@@ -311,6 +311,15 @@ MSG
     fi
 }
 
+# Links do aplicativo ficam no modelo de entrega usado nas compras.
+# Reaproveita exatamente esses links nos testes, para nao haver dois
+# lugares diferentes para configurar o mesmo app.
+app_links_from_delivery(){
+    local file="${DELIVER_MSG_FILE:-/etc/VPNManager/conf/msg_entrega.txt}"
+    [[ -f "$file" ]] || return 0
+    grep -oE 'https?://[^[:space:]]+' "$file" | sort -u
+}
+
 # ── Planos (arquivo: nome|dias|valor) ────────────────────────
 
 planos_list(){
@@ -1000,11 +1009,18 @@ do_teste_manual(){
     fi
     local result; result=$(ssh_create_api "$user" "$pass" "1" "1" 2>&1)
     if [[ "$result" == "CRIADOCOMSUCESSO" ]]; then
-        echo "✅ *Teste criado!*
+        local out app_links
+        out="✅ *Teste criado!*
 
 👤 Usuário : \`$user\`
 🔑 Senha   : \`$pass\`
 ⏱ Expira  : ${minutos} minuto(s)"
+        app_links=$(app_links_from_delivery)
+        [[ -n "$app_links" ]] && out="${out}
+
+📱 *Baixe o aplicativo:*
+${app_links}"
+        echo "$out"
         nohup bash -c "sleep $((minutos * 60)) && ssh_remove_api '$user'" >/dev/null 2>&1 &
     else
         echo "❌ Erro ao criar teste: $result"
@@ -1055,6 +1071,14 @@ do_teste_auto(){
 
 🆔 UUID V2Ray:
 \`$uuid\`"
+    fi
+
+    local app_links; app_links=$(app_links_from_delivery)
+    if [[ -n "$app_links" ]]; then
+        out="${out}
+
+📱 *Baixe o aplicativo:*
+${app_links}"
     fi
 
 echo "$out"
@@ -1218,16 +1242,13 @@ Se acha que é um engano, procure o *suporte*."
     local out; out=$(do_teste_auto "2" "ssh")
     if [[ "$out" == *"✅"* ]]; then
         _reg_test_last "$chat"
-        local dmsg exp tuser tpass
-        IFS='|' read -r tuser tpass < "$TEST_GERADO_FILE" 2>/dev/null
-        exp=$(date -d "+2 hours" "+%d/%m/%Y %H:%M")
-        dmsg=$(cat "$DELIVER_MSG_FILE" 2>/dev/null)
-        dmsg=$(echo "$dmsg" | sed "s|{login}|${tuser}|g; s|{senha}|${tpass}|g; s|{validade}|${exp}|g; s|{plano}|Teste 2h|g")
+        # O link do app já vem dentro de $out (via app_links_from_delivery).
+        # Antes era enviado o texto de "pagamento aprovado" da compra, o que
+        # duplicava credenciais e confundia o cliente no teste grátis.
         tg_send_to "$chat" "${out}
 
 🆓 *Teste gratuito* — expira em *2h* e é removido automaticamente.
 ⏳ Limite: *1 teste a cada 24h*."
-        [[ -n "$dmsg" ]] && tg_send_to "$chat" "$dmsg"
     else
         tg_send_to "$chat" "❌ Não consegui gerar o teste agora. Tente novamente em alguns minutos.
 $out"
