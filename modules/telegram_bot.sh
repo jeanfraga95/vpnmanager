@@ -320,6 +320,30 @@ app_links_from_delivery(){
     grep -oE 'https?://[^[:space:]]+' "$file" | sort -u
 }
 
+# Troca somente a parte dos links do app na mensagem de entrega.
+# O resto do texto (login/senha/validade/plano) fica intacto.
+set_app_links_in_delivery(){
+    local file="${DELIVER_MSG_FILE:-/etc/VPNManager/conf/msg_entrega.txt}"
+    [[ -f "$file" ]] || _deliver_msg_default
+    python3 - "$file" "$1" <<'PY'
+import sys, re, pathlib
+path = pathlib.Path(sys.argv[1])
+links_raw = sys.argv[2]
+text = path.read_text(encoding='utf-8', errors='replace') if path.exists() else ''
+lines = [ln for ln in text.splitlines() if not re.search(r'https?://', ln)]
+while lines and not lines[-1].strip():
+    lines.pop()
+links = [ln.strip() for ln in links_raw.splitlines() if ln.strip()]
+out = '\n'.join(lines)
+if out and not out.endswith('\n'):
+    out += '\n'
+if links:
+    out += '\n📱 *Baixe o aplicativo:*\n' + '\n'.join(links) + '\n'
+path.write_text(out, encoding='utf-8')
+PY
+    chmod 600 "$file" 2>/dev/null || true
+}
+
 # ── Planos (arquivo: nome|dias|valor) ────────────────────────
 
 planos_list(){
@@ -806,9 +830,9 @@ KB_USERS='{"inline_keyboard":[[{"text":"➕ Criar usuário","callback_data":"w_c
 
 KB_BACK='{"inline_keyboard":[[{"text":"⬅️ Voltar","callback_data":"m_main"}]]}'
 
-KB_LOJA='{"inline_keyboard":[[{"text":"💰 Mercado Pago","callback_data":"a_mp"}],[{"text":"📋 Planos de Login","callback_data":"m_planos"}],[{"text":"✉️ Mensagem de entrega","callback_data":"a_msg"}],[{"text":"🛍 Compras realizadas","callback_data":"a_compras"}],[{"text":"🛍 Loja ON/OFF","callback_data":"a_loja"}],[{"text":"⬅️ Voltar","callback_data":"m_main"}]]}'
+KB_LOJA='{"inline_keyboard":[[{"text":"💰 Mercado Pago","callback_data":"a_mp"}],[{"text":"📋 Planos de Login","callback_data":"m_planos"}],[{"text":"✉️ Mensagem de entrega","callback_data":"a_msg"}],[{"text":"📱 Link do aplicativo","callback_data":"a_applink"}],[{"text":"🛍 Compras realizadas","callback_data":"a_compras"}],[{"text":"🛍 Loja ON/OFF","callback_data":"a_loja"}],[{"text":"⬅️ Voltar","callback_data":"m_main"}]]}'
 
-KB_MSGENTREGA='{"inline_keyboard":[[{"text":"🔄 Usar mensagem padrão","callback_data":"a_msg_reset"}],[{"text":"⬅️ Voltar","callback_data":"m_loja"}]]}'
+KB_MSGENTREGA='{"inline_keyboard":[[{"text":"📱 Trocar link do app","callback_data":"a_applink"}],[{"text":"🔄 Usar mensagem padrão","callback_data":"a_msg_reset"}],[{"text":"⬅️ Voltar","callback_data":"m_loja"}]]}'
 
 KB_TESTE_DURACAO='{"inline_keyboard":[[{"text":"1 hora","callback_data":"td_1"},{"text":"2 horas","callback_data":"td_2"},{"text":"4 horas","callback_data":"td_4"}],[{"text":"⬅️ Voltar","callback_data":"m_users"}]]}'
 
@@ -1499,6 +1523,32 @@ Token: \`${MP_TOKEN:0:12}\`..."
 $(cat "$DELIVER_MSG_FILE")
 "
             ;;
+        applink)
+            local line links="" invalid=""
+            while IFS= read -r line; do
+                line=$(echo "$line" | xargs)
+                [[ -z "$line" ]] && continue
+                if [[ "$line" =~ ^https?://[^[:space:]]+$ ]]; then
+                    links="${links}${line}"$'\n'
+                else
+                    invalid="$line"
+                    break
+                fi
+            done <<< "$raw"
+            if [[ -n "$invalid" ]]; then
+                out="❌ Link inválido: \`$invalid\`
+Envie a URL completa, começando com \`http://\` ou \`https://\`."
+            elif [[ -z "$links" ]]; then
+                out="❌ Nenhum link enviado. Nada foi alterado."
+            else
+                set_app_links_in_delivery "$links"
+                out="📱 *Link do aplicativo atualizado!*
+
+$(app_links_from_delivery)
+
+Esse link será usado na *compra* e também nos *testes*."
+            fi
+            ;;
         divulgar)
             local texto="$raw"
             if [[ -z "$texto" ]]; then
@@ -1829,6 +1879,15 @@ Envie o texto que o cliente recebe quando o *pagamento é aprovado*.
 Variáveis disponíveis:
 {login}  {senha}  {validade}  {plano}"
                     show_screen "$(cat "$DELIVER_MSG_FILE" 2>/dev/null)" "$KB_MSGENTREGA"
+                    ;;
+                a_applink)
+                    start_wizard "applink" "📱 *Link do aplicativo*
+
+Envie o link do aplicativo (ou vários links, um por linha).
+Exemplo:
+\`https://play.google.com/store/apps/details?id=seu.app\`
+
+Esse link será usado na *compra* e também nos *testes*."
                     ;;
                 a_msg_reset)
                     _deliver_msg_default
