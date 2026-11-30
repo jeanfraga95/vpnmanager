@@ -2055,7 +2055,7 @@ func reaper() {
 			last    time.Time
 			lastAct time.Time
 		}
-		var stale, gapStuck, dlFrozen []*Session
+		var stale, gapStuck, dlFrozen, dlStuck []*Session
 		var candidates []sinfo // candidatas a trim por excesso de dlBuf (ordinario + pressao de RAM)
 		var totalDL int64
 		for _, s := range registry.m {
@@ -2095,6 +2095,18 @@ func reaper() {
 				(s.lastUpWrite.IsZero() || time.Since(s.lastUpWrite) >= 30*time.Second) {
 				dlFrozen = append(dlFrozen, s)
 			}
+
+			// cleanup estilo dtproto (client_inactive_timeout=120s): o app
+			// continua mandando ACK/upload com o download ja morto, entao
+			// lastAct e lastUpWrite ficam "recentes" e os detectores acima
+			// nunca disparam. Aqui o upload é ignorado de proposito: 120s
+			// sem nenhum byte real de download + buffer preso grande =
+			// sessao presa. Faz reset limpo (reancora o banner).
+			if !s.dead && s.everData && !s.lastDLAdvance.IsZero() &&
+				time.Since(s.lastDLAdvance) >= *flagIdle &&
+				len(s.dlBuf) >= 32<<20 {
+				dlStuck = append(dlStuck, s)
+			}
 			if !s.dead && len(s.served) > 0 && len(s.dlBuf) > 0 {
 				candidates = append(candidates, sinfo{s, int64(len(s.dlBuf)), s.last, lastAct})
 				totalDL += int64(len(s.dlBuf))
@@ -2121,6 +2133,17 @@ func reaper() {
 			s.mu.Lock()
 			log.Printf("sessao %x: CONGELAMENTO de download (obs=%d empty=%d dlBuf=%dKB parado ha %.0fs) -> reset p/ reconexao limpa",
 				s.key[:4], s.dlObsoleteCnt, s.dlEmptyHits, len(s.dlBuf)/1024, time.Since(s.lastDLAdvance).Seconds())
+			s.resetLocked()
+			s.mu.Unlock()
+		}
+
+		for _, s := range dlStuck {
+			s.mu.Lock()
+			stuckFor := time.Since(s.lastDLAdvance).Seconds()
+			bufKB := len(s.dlBuf) / 1024
+			empty := s.dlEmptyHits
+			log.Printf("sessao %x: DOWNLOAD PRESO ha %.0fs (dlBuf=%dKB empty=%d) -> reset p/ reconexao limpa",
+				s.key[:4], stuckFor, bufKB, empty)
 			s.resetLocked()
 			s.mu.Unlock()
 		}
