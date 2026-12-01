@@ -134,36 +134,31 @@ AUTO_BACKUP_LAST="$AUTO_BACKUP_LAST"
 CONF
 }
 
-tg_send(){
-    curl -s --max-time 12 -X POST "${API}/sendMessage" \
-        -d "chat_id=${BOT_CHAT_ID}" \
-        -d "parse_mode=Markdown" \
-        --data-urlencode "text=$1"
+# POST cru na API do Telegram; devolve o JSON (para conferir "ok":true).
+_tg_post(){
+    local method="$1"; shift
+    curl -s --max-time 12 -X POST "${API}/${method}" "$@" 2>/dev/null
 }
 
-tg_send_kb(){
-    curl -s --max-time 12 -X POST "${API}/sendMessage" \
-        -d "chat_id=${BOT_CHAT_ID}" \
-        -d "parse_mode=Markdown" \
-        --data-urlencode "text=$1" \
-        --data-urlencode "reply_markup=$2"
-}
+tg_send(){ tg_send_to "$BOT_CHAT_ID" "$1"; }
 
-tg_send_force(){
-    curl -s --max-time 12 -X POST "${API}/sendMessage" \
-        -d "chat_id=${BOT_CHAT_ID}" \
-        -d "parse_mode=Markdown" \
-        --data-urlencode "text=$1" \
-        --data-urlencode 'reply_markup={"force_reply":true,"selective":true}'
-}
+tg_send_kb(){ tg_send_to "$BOT_CHAT_ID" "$1" "$2"; }
+
+tg_send_force(){ tg_send_to "$BOT_CHAT_ID" "$1" '{"force_reply":true,"selective":true}'; }
 
 tg_edit_kb(){
-    curl -s --max-time 12 -X POST "${API}/editMessageText" \
-        -d "chat_id=${BOT_CHAT_ID}" \
-        -d "message_id=$1" \
-        -d "parse_mode=Markdown" \
-        --data-urlencode "text=$2" \
-        --data-urlencode "reply_markup=$3"
+    local mid="$1" text="$2" kb="$3" r1 r2
+    r1=$(_tg_post editMessageText -d "chat_id=${BOT_CHAT_ID}" -d "message_id=${mid}" \
+        -d "parse_mode=Markdown" --data-urlencode "text=${text}" \
+        --data-urlencode "reply_markup=${kb}")
+    [[ "$r1" == *'"ok":true'* ]] && return 0
+    r2=$(_tg_post editMessageText -d "chat_id=${BOT_CHAT_ID}" -d "message_id=${mid}" \
+        --data-urlencode "text=${text}" --data-urlencode "reply_markup=${kb}")
+    [[ "$r2" == *'"ok":true'* ]] && return 0
+    printf '%s aviso=EDICAO_MENU_FALHOU md=%s plain=%s\n' "$(date '+%F %T')" \
+        "$(printf '%s' "$r1" | tr -d '\n' | head -c 240)" \
+        "$(printf '%s' "$r2" | tr -d '\n' | head -c 240)" >> /root/vpnbot_erros.log
+    return 1
 }
 
 tg_delete(){
@@ -186,29 +181,50 @@ tg_send_file(){
 
 # envia mensagem para um chat específico (ex: cliente da loja),
 # com ou sem teclado inline — não toca na tela do admin.
+# Envia tentando Markdown e, se o Telegram recusar a formatacao
+# (ex.: "_" solto num link ou "@nome_com_underscore"), reenvia em
+# TEXTO PURO. O cliente nunca deixa de receber o acesso por isso.
 tg_send_to(){
-    local chat="$1" text="$2" kb="$3"
-    if [[ -n "$kb" ]]; then
-        curl -s --max-time 12 -X POST "${API}/sendMessage" \
-            -d "chat_id=${chat}" \
-            -d "parse_mode=Markdown" \
-            --data-urlencode "text=${text}" \
-            --data-urlencode "reply_markup=${kb}" > /dev/null 2>&1
-    else
-        curl -s --max-time 12 -X POST "${API}/sendMessage" \
-            -d "chat_id=${chat}" \
-            -d "parse_mode=Markdown" \
-            --data-urlencode "text=${text}" > /dev/null 2>&1
+    local chat="$1" text="$2" kb="${3:-}" r1 r2
+    local a=(-d "chat_id=${chat}" -d "parse_mode=Markdown" --data-urlencode "text=${text}")
+    [[ -n "$kb" ]] && a+=(--data-urlencode "reply_markup=${kb}")
+    r1=$(_tg_post sendMessage "${a[@]}")
+    [[ "$r1" == *'"ok":true'* ]] && return 0
+    local b=(-d "chat_id=${chat}" --data-urlencode "text=${text}")
+    [[ -n "$kb" ]] && b+=(--data-urlencode "reply_markup=${kb}")
+    r2=$(_tg_post sendMessage "${b[@]}")
+    if [[ "$r2" == *'"ok":true'* ]]; then
+        printf '%s chat=%s aviso=markdown_recusado_entregue_texto_puro erro=%s\n' \
+            "$(date '+%F %T')" "$chat" "$(printf '%s' "$r1" | tr -d '\n' | head -c 240)" \
+            >> /root/vpnbot_erros.log
+        return 0
     fi
+    printf '%s chat=%s aviso=ENTREGA_FALHOU md=%s plain=%s\n' \
+        "$(date '+%F %T')" "$chat" \
+        "$(printf '%s' "$r1" | tr -d '\n' | head -c 240)" \
+        "$(printf '%s' "$r2" | tr -d '\n' | head -c 240)" \
+        >> /root/vpnbot_erros.log
+    return 1
 }
 
 # envia sem esconder a resposta do Telegram (usado na divulgação p/ contar entregas)
 tg_send_to_resp(){
-    local chat="$1" text="$2"
-    curl -s --max-time 12 -X POST "${API}/sendMessage" \
-        -d "chat_id=${chat}" \
-        -d "parse_mode=Markdown" \
-        --data-urlencode "text=${text}"
+    local chat="$1" text="$2" r1 r2
+    r1=$(_tg_post sendMessage -d "chat_id=${chat}" -d "parse_mode=Markdown" --data-urlencode "text=${text}")
+    [[ "$r1" == *'"ok":true'* ]] && { printf '%s' "$r1"; return 0; }
+    r2=$(_tg_post sendMessage -d "chat_id=${chat}" --data-urlencode "text=${text}")
+    if [[ "$r2" == *'"ok":true'* ]]; then
+        printf '%s chat=%s aviso=markdown_recusado_entregue_texto_puro erro=%s\n' \
+            "$(date '+%F %T')" "$chat" "$(printf '%s' "$r1" | tr -d '\n' | head -c 240)" \
+            >> /root/vpnbot_erros.log
+        printf '%s' "$r2"; return 0
+    fi
+    printf '%s chat=%s aviso=ENTREGA_FALHOU md=%s plain=%s\n' \
+        "$(date '+%F %T')" "$chat" \
+        "$(printf '%s' "$r1" | tr -d '\n' | head -c 240)" \
+        "$(printf '%s' "$r2" | tr -d '\n' | head -c 240)" \
+        >> /root/vpnbot_erros.log
+    printf '%s' "$r2"; return 1
 }
 
 # guarda quem já interagiu com o bot (p/ divulgações); sem duplicar
@@ -576,7 +592,9 @@ entregar_login(){
     local chat="$1" nome="$2" dias="$3" valor="$4"
     local user="v$(gen_rand 6)" pass="$(gen_rand 10)"
     local result; result=$(ssh_create_api "$user" "$pass" "$dias" "0" 2>&1)
-    if [[ "$result" != "CRIADOCOMSUCESSO" ]]; then
+    # O helper pode devolver aviso extra no stdout mesmo tendo criado o
+    # usuario. Confirma no sistema antes de desistir da entrega.
+    if [[ "$result" != "CRIADOCOMSUCESSO" ]] && ! getent passwd "$user" > /dev/null 2>&1; then
         tg_send "⚠️ *Falha ao criar login vendido*
 Cliente: $chat
 Plano: $nome (${dias}d, R\$$valor)
@@ -587,8 +605,20 @@ Crie o acesso manualmente e envie ao cliente." > /dev/null 2>&1
     local exp; exp=$(date "+%d/%m/%Y" -d "+$((dias + 1)) days")
     local msg; msg=$(cat "$DELIVER_MSG_FILE" 2>/dev/null)
     msg=$(echo "$msg" | sed "s|{login}|${user}|g; s|{senha}|${pass}|g; s|{validade}|${exp}|g; s|{plano}|${nome}|g")
-    tg_send_to "$chat" "$msg"
-    tg_send_to "$chat" "💡 *Dica:* use \`/renovar\` no bot quando quiser *renovar* este acesso."
+    if tg_send_to "$chat" "$msg"; then
+        tg_send_to "$chat" "💡 *Dica:* use \`/renovar\` no bot quando quiser *renovar* este acesso."
+    else
+        # ultima linha de defesa: avisa o admin com as credenciais
+        printf '%s chat=%s login=%s senha=%s aviso=ENTREGA_NAO_ENVIADA\n' \
+            "$(date '+%F %T')" "$chat" "$user" "$pass" >> /root/vpnbot_erros.log
+        tg_send "⚠️ *Entrega NAO enviada ao cliente*
+Cliente: $chat
+Plano: $nome (${dias}d, R\$$valor)
+Login: $user
+Senha: $pass
+Validade: $exp
+Reenvie manualmente para o cliente." > /dev/null 2>&1
+    fi
     registrar_compra "$chat" "$nome" "$dias" "$valor" "aprovado" "$user"
     local _uname; _uname=$(awk -F'|' -v c="$chat" '$1==c{print $2; exit}' "$CLIENTES_FILE" 2>/dev/null)
     [[ -z "$_uname" ]] && _uname="sem_username"
@@ -640,11 +670,13 @@ Login: ${login}" > /dev/null 2>&1
 
 check_pix_pending(){
     [[ -f "$PIX_PENDING_FILE" ]] || return
+    local proc_db="/root/vpnbot_pix_processados.db"
     local tmp="${PIX_PENDING_FILE}.tmp"
     : > "$tmp"
     local now_ts; now_ts=$(date +%s)
     while IFS='|' read -r pid chat nome dias valor ts modo login; do
         [[ -z "$pid" ]] && continue
+        grep -qx "$pid" "$proc_db" 2>/dev/null && continue
         local st; st=$(mp_payment_status "$pid")
         local status; status=$(echo "$st" | python3 -c "import sys,json
 try:
@@ -658,9 +690,11 @@ except Exception:
                 else
                     entregar_login "$chat" "$nome" "$dias" "$valor"
                 fi
+                echo "$pid" >> "$proc_db"
                 ;;
             rejected|cancelled|expired)
                 tg_send_to "$chat" "❌ Seu pagamento (*\`${pid}\`*) foi *${status}*. Se houve cobrança indevida, chame o suporte." > /dev/null 2>&1
+                echo "$pid" >> "$proc_db"
                 ;;
             *)
                 if (( now_ts - ts > 5400 )); then
@@ -1059,7 +1093,7 @@ do_teste_auto(){
     local pass="$(gen_rand 10)"
 
     local result; result=$(ssh_create_api "$user" "$pass" "1" "1" 2>&1)
-    if [[ "$result" != "CRIADOCOMSUCESSO" ]]; then
+    if [[ "$result" != "CRIADOCOMSUCESSO" ]] && ! getent passwd "$user" > /dev/null 2>&1; then
         echo "❌ Erro ao criar teste: $result"
         return
     fi
@@ -1265,14 +1299,24 @@ Se acha que é um engano, procure o *suporte*."
     tg_answer_cb "$cbid" "Gerando seu teste de 2h..."
     local out; out=$(do_teste_auto "2" "ssh")
     if [[ "$out" == *"✅"* ]]; then
-        _reg_test_last "$chat"
         # O link do app já vem dentro de $out (via app_links_from_delivery).
-        # Antes era enviado o texto de "pagamento aprovado" da compra, o que
-        # duplicava credenciais e confundia o cliente no teste grátis.
-        tg_send_to "$chat" "${out}
+        # So grava o limite de 24h DEPOIS que a mensagem foi realmente
+        # entregue: antes uma falha de Markdown travava o cliente por 24h
+        # sem ele ter recebido usuario/senha.
+        if tg_send_to "$chat" "${out}
 
 🆓 *Teste gratuito* — expira em *2h* e é removido automaticamente.
-⏳ Limite: *1 teste a cada 24h*."
+⏳ Limite: *1 teste a cada 24h*."; then
+            _reg_test_last "$chat"
+        else
+            local du dp
+            du=$(printf '%s\n' "$out" | sed -n 's/.*Usuário[^`]*`\([^`]*\)`.*/\1/p' | head -1)
+            dp=$(printf '%s\n' "$out" | sed -n 's/.*Senha[^`]*`\([^`]*\)`.*/\1/p' | head -1)
+            tg_answer_cb "$cbid" "Teste: ${du:-?} / ${dp:-?}"
+            tg_send_to "$chat" "Seu teste de 2h:
+Usuario: ${du:-?}
+Senha: ${dp:-?}"
+        fi
     else
         tg_send_to "$chat" "❌ Não consegui gerar o teste agora. Tente novamente em alguns minutos.
 $out"
