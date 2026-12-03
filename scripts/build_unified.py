@@ -323,6 +323,18 @@ if os.path.exists(PATCH10):
 else:
     print('AVISO: patch dtproto-lifecycle nao encontrado:', PATCH10)
 
+# 3k) download preso: reset apos 120s sem bytes reais de download
+# (commit 848f7d1), reproduzivel a partir de bhttpssh.
+PATCH11 = os.path.join(SCRIPTS, 'apply_dl_stuck.py')
+if os.path.exists(PATCH11):
+    import importlib.util
+    _spec11 = importlib.util.spec_from_file_location('apply_dl_stuck', PATCH11)
+    _mod11 = importlib.util.module_from_spec(_spec11)
+    _spec11.loader.exec_module(_mod11)
+    _mod11.apply(DST + '/main.go')
+else:
+    print('AVISO: patch dl-stuck nao encontrado:', PATCH11)
+
 # gofmt para manter o fonte versionado estavel entre rebuilds.
 import subprocess
 subprocess.check_call(['/usr/local/go/bin/gofmt', '-w',

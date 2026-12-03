@@ -1619,31 +1619,25 @@ func handleConn(c net.Conn, dest string, fallback string) {
 			}
 
 			if probeType == 4 {
-				// ── Batch probe: N respostas de 1399 bytes com fill pattern ──
-				numResp := 2
-				if len(dec) >= 10 {
-					n := int(binary.BigEndian.Uint32(dec[6:10]))
-					if n > 0 && n <= 64 {
-						numResp = n
-					}
-				}
-				respPayload := make([]byte, 1399)
+				// ── Capability probe (HTTP Injector 7.x) ──
+				// O cliente novo trata mode 4 como echo de capacidade e exige
+				// EXATAMENTE 10 bytes; o batch antigo (N x 1399) fazia ele
+				// falhar com "invalid probe response for mode 4 (length
+				// 1399, want 10)". Nenhum cliente real observado em
+				// producao (capturas de 03/12) usava o batch.
 				n := min(10, len(dec))
+				respPayload := make([]byte, 10)
 				copy(respPayload[:n], dec[:n])
-				for i := 10; i < 1399; i++ {
-					respPayload[i] = byte(i * 31)
-				}
 				resp := crypt(respPayload, key[:], typ, seq, true)
-				for i := 0; i < numResp; i++ {
-					sl, ok := out.alloc()
-					if !ok {
-						vlog("connOut entupida batch-probe — skip slot %d", i)
-						continue
-					}
-					out.put(sl, mkResp(0, resp))
+				sl, ok := out.alloc()
+				if !ok {
+					vlog("connOut entupida mode4-probe — skip")
+					continue
 				}
-				vlog("BATCH PROBE: %d responses enviado (dec[5]=4)", numResp)
-
+				out.put(sl, mkResp(0, resp))
+				if len(dec) < 10 {
+					vlog("mode4-probe curto: len(dec)=%d", len(dec))
+				}
 			} else if probeType == 2 {
 				// ── Download MTU probe: gerar H bytes com fill pattern ──
 				// App valida: length==H, bytes 10..H-1 == index*31

@@ -27,8 +27,8 @@ def apply(path):
         'idleTTL')
 
     rep(
-        '\tmaxConnOutQ     = 32768 // slots na fila de resposta por conexao (app 5.0.0: 32 connections)\n',
-        '\tmaxConnOutQ     = 32768 // slots na fila de resposta por conexao (app 5.0.0: 32 connections)\n'
+        '\tmaxConnOutQ    = 32768 // slots na fila de resposta por conexao (app 5.0.0: 32 connections)\n',
+        '\tmaxConnOutQ    = 32768 // slots na fila de resposta por conexao (app 5.0.0: 32 connections)\n'
         '\tupQueueBytesMax = 8 << 20 // limite de bytes na fila de upload (dtproto NormalizedMaxUploadQueueBytes)\n',
         'upQueueBytesMax')
 
