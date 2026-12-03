@@ -335,6 +335,21 @@ if os.path.exists(PATCH11):
 else:
     print('AVISO: patch dl-stuck nao encontrado:', PATCH11)
 
+# 3l) sniff adaptativo + protecao das lanes BHP pre-abertas.
+# Captura passiva na 134:80 mostrou que 72/92 respostas 101 eram seguidas por
+# frame BHP; lanes ociosas chegam a ~10s. Um IP que ja falou BHP nunca recebe
+# 101 antecipado e segue para o motor BHP (espera o frame). IPs sem historico
+# mantem o fallback 101, com janela adaptativa ao RTT (TCP_INFO).
+PATCH12 = os.path.join(SCRIPTS, 'apply_sniff_adaptive.py')
+if os.path.exists(PATCH12):
+    import importlib.util
+    _spec12 = importlib.util.spec_from_file_location('apply_sniff_adaptive', PATCH12)
+    _mod12 = importlib.util.module_from_spec(_spec12)
+    _spec12.loader.exec_module(_mod12)
+    _mod12.apply(DST + '/main.go')
+else:
+    print('AVISO: patch sniff-adaptive nao encontrado:', PATCH12)
+
 # gofmt para manter o fonte versionado estavel entre rebuilds.
 import subprocess
 subprocess.check_call(['/usr/local/go/bin/gofmt', '-w',

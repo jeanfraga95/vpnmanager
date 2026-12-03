@@ -68,6 +68,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -107,20 +108,21 @@ const (
 )
 
 var (
-	flagPort     = flag.Int("port", 0, "porta local para escutar")
-	flagBind     = flag.String("bind", "", "endereco local opcional (ip:porta ou :porta); sobrepoe --port")
-	flagStatic   = flag.String("static-target", "", "destino host:porta (compat painel)")
-	flagUdpgw    = flag.Bool("udpgw-enable", true, "ignorado (compat painel)")
-	flagSSHen    = flag.Bool("ssh-enable", true, "ignorado (compat painel)")
-	flagTo       = flag.String("to", "127.0.0.1:22", "destino local (host:porta)")
-	flagFallback = flag.String("fallback-target", "", "se 1o frame nao for BHTTP, repassa a conexao crua para este host:porta")
-	flagTun      = flag.String("tun", "dtp0", "interface TUN do modo dtproto")
-	flagIdle     = flag.Duration("idle", idleSessionTTL, "tempo de vida de sessao ociosa")
-	flagVerbose  = flag.Bool("verbose", false, "log detalhado")
-	flagQUICPort = flag.Int("quic-port", 0, "porta UDP para QUIC (0 = desabilitado)")
-	flagTLSCert  = flag.String("tls-cert", "", "caminho para certificado TLS (para QUIC)")
-	flagTLSKey   = flag.String("tls-key", "", "caminho para chave TLS (para QUIC)")
-	flagSilentWS = flag.Bool("silent-ws", false, "conexao sem dados iniciais recebe 101 (como o C) em vez de virar BHTTP")
+	flagPort         = flag.Int("port", 0, "porta local para escutar")
+	flagBind         = flag.String("bind", "", "endereco local opcional (ip:porta ou :porta); sobrepoe --port")
+	flagStatic       = flag.String("static-target", "", "destino host:porta (compat painel)")
+	flagUdpgw        = flag.Bool("udpgw-enable", true, "ignorado (compat painel)")
+	flagSSHen        = flag.Bool("ssh-enable", true, "ignorado (compat painel)")
+	flagTo           = flag.String("to", "127.0.0.1:22", "destino local (host:porta)")
+	flagFallback     = flag.String("fallback-target", "", "se 1o frame nao for BHTTP, repassa a conexao crua para este host:porta")
+	flagTun          = flag.String("tun", "dtp0", "interface TUN do modo dtproto")
+	flagIdle         = flag.Duration("idle", idleSessionTTL, "tempo de vida de sessao ociosa")
+	flagVerbose      = flag.Bool("verbose", false, "log detalhado")
+	flagQUICPort     = flag.Int("quic-port", 0, "porta UDP para QUIC (0 = desabilitado)")
+	flagTLSCert      = flag.String("tls-cert", "", "caminho para certificado TLS (para QUIC)")
+	flagTLSKey       = flag.String("tls-key", "", "caminho para chave TLS (para QUIC)")
+	flagSilentWS     = flag.Bool("silent-ws", false, "conexao sem dados iniciais recebe 101 (como o C) em vez de virar BHTTP")
+	flagSniffGraceMS = flag.Int("sniff-grace-ms", 0, "forca a janela de sniff em ms (0 = adaptativo por RTT)")
 
 	dtLn      net.Listener
 	dtAddr    string
@@ -1564,6 +1566,104 @@ func clampChunk(n uint32) int {
 	return int(n)
 }
 
+// peerIP extrai o IP do peer sem a porta.
+func peerIP(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	s := a.String()
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return h
+	}
+	return s
+}
+
+// BHP recente por IP: uma lane pre-aberta pode ficar ociosa por varios
+// segundos antes do 1o frame. Se o IP ja falou BHP, nao podemos responder
+// 101 (o cliente interpretaria o HTTP como resposta BHP). TTL conservador.
+const bhpIPTTL = time.Hour
+
+var (
+	bhpIPMu   sync.Mutex
+	bhpIPLast = make(map[string]time.Time)
+)
+
+func markBHP(ip string) {
+	if ip == "" {
+		return
+	}
+	now := time.Now()
+	bhpIPMu.Lock()
+	bhpIPLast[ip] = now
+	if len(bhpIPLast) > 4096 {
+		cut := now.Add(-bhpIPTTL)
+		for k, t := range bhpIPLast {
+			if t.Before(cut) {
+				delete(bhpIPLast, k)
+			}
+		}
+	}
+	bhpIPMu.Unlock()
+}
+
+func isBHPIP(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	bhpIPMu.Lock()
+	t, ok := bhpIPLast[ip]
+	bhpIPMu.Unlock()
+	return ok && time.Since(t) < bhpIPTTL
+}
+
+// tcpRTT estima o RTT da conexao via TCP_INFO (Linux). Retorna 0 quando
+// indisponivel (socket nao-TCP, QUIC, ou sistema sem TCP_INFO).
+func tcpRTT(c net.Conn) time.Duration {
+	tcp, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var rtt time.Duration
+	var gerr error
+	if cerr := raw.Control(func(fd uintptr) {
+		var info *unix.TCPInfo
+		info, gerr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+		if gerr == nil && info != nil && info.Rtt > 0 {
+			rtt = time.Duration(info.Rtt) * time.Microsecond
+		}
+	}); cerr != nil || gerr != nil {
+		return 0
+	}
+	return rtt
+}
+
+// sniffGrace calcula a janela de espera pelo 1o byte antes de decidir entre
+// BHP e o caminho silencioso (101). Em 4G/CGNAT o primeiro frame BHP pode
+// chegar bem depois do accept; um valor fixo de 200ms fazia o servidor
+// responder 101 e o cliente falhar com "invalid BHP response length".
+// Escala com o RTT medido, com piso (jitter do app) e teto (orcamento de
+// dial do app ~3s, que tambem inclui TCP+WS+SSH).
+func sniffGrace(c net.Conn) time.Duration {
+	rtt := tcpRTT(c)
+	grace := 1200 * time.Millisecond // piso
+	if rtt > 0 {
+		if g := 3 * rtt; g > grace {
+			grace = g
+		}
+	}
+	if grace > 3000*time.Millisecond {
+		grace = 3000 * time.Millisecond // teto
+	}
+	if *flagVerbose {
+		vlog("sniff grace=%v rtt=%v", grace, rtt)
+	}
+	return grace
+}
+
 func handleConn(c net.Conn, dest string, fallback string) {
 	defer c.Close()
 	isQUIC := false
@@ -1574,9 +1674,14 @@ func handleConn(c net.Conn, dest string, fallback string) {
 		// peek no primeiro byte para detectar TLS ClientHello (0x16)
 		sniffWait := 200 * time.Millisecond
 		if *flagSilentWS {
-			// App BHTTP reporta rtt=81ms: com 50ms o 1o frame chegava depois
-			// do 101 e o stream SSH era corrompido na autenticacao.
-			sniffWait = 200 * time.Millisecond
+			// Em 4G/CGNAT o 1o frame BHP pode chegar bem depois do accept.
+			// Janela adaptativa ao RTT medido (TCP_INFO), com piso e teto.
+			// 200ms fixos faziam o servidor mandar 101 e o cliente falhar
+			// com "invalid BHP response length".
+			sniffWait = sniffGrace(c)
+		}
+		if *flagSniffGraceMS > 0 {
+			sniffWait = time.Duration(*flagSniffGraceMS) * time.Millisecond
 		}
 		c.SetReadDeadline(time.Now().Add(sniffWait))
 		one := make([]byte, 1)
@@ -1629,11 +1734,12 @@ func handleConn(c net.Conn, dest string, fallback string) {
 					routeWS(c, pfx)
 					return
 				}
-				if *flagSilentWS {
-					log.Printf("CONN %s: frame fragmentado %dB no modo silent-ws -> WS", c.RemoteAddr(), len(pfx))
-					routeWS(c, pfx)
-					return
-				}
+				// 1o byte 0..frameResume = frame BHP (probe/upload/download/
+				// ack/resume). Mesmo com o cabecalho incompleto, NAO mandar
+				// para WS: marca o IP e deixa o loop BHP ler o resto.
+				markBHP(peerIP(c.RemoteAddr()))
+				throttledLog(fmt.Sprintf("sniff-frag-%d", pfx[0]),
+					"CONN %s: frame BHP fragmentado %dB, segue BHP", c.RemoteAddr(), len(pfx))
 				c = &prefixConn{Conn: c, prefix: pfx}
 			} else {
 				hdr := append(one, rest...)
@@ -1654,20 +1760,29 @@ func handleConn(c net.Conn, dest string, fallback string) {
 					routeNonBHTTP(c, fallback, hdr)
 					return
 				}
+				markBHP(peerIP(c.RemoteAddr()))
 				throttledLog(fmt.Sprintf("sniff-%d", hdr[0]), "CONN %s: sniff OK %dB, type=%d", c.RemoteAddr(), len(hdr), hdr[0])
 				c = &prefixConn{Conn: c, prefix: append([]byte(nil), hdr...)}
 			}
 		} else {
-			if *flagSilentWS {
-				// Comportamento do proxy C na 8080: o app abre a TCP e espera
-				// o 101. No 4G/CGNAT o 1o pacote pode demorar; sem isso a
-				// conexao cairia no motor BHTTP e nunca responderia.
-				log.Printf("CONN %s: sniff nil no modo silent-ws -> 101 imediato", c.RemoteAddr())
-				routeWS(c, nil)
-				return
+			ne, isTimeout := err.(net.Error)
+			if *flagSilentWS && isTimeout && ne.Timeout() {
+				// Lane pre-aberta de um cliente BHP fica ociosa por varios
+				// segundos antes do 1o frame. NUNCA mandar 101 para um IP
+				// que ja falou BHP: segue para o loop BHP e espera o frame.
+				if isBHPIP(peerIP(c.RemoteAddr())) {
+					log.Printf("CONN %s: sniff nil, IP com BHP recente -> aguarda frame BHP", c.RemoteAddr())
+				} else {
+					// Cliente realmente silencioso: comportamento do proxy C
+					// na 8080, envia o 101 (janela adaptativa).
+					log.Printf("CONN %s: sniff nil no modo silent-ws -> 101 (espera %v)", c.RemoteAddr(), sniffWait)
+					routeWS(c, nil)
+					return
+				}
+			} else {
+				// timeout/erro sem dados — assume BHTTP (o loop abaixo decide)
+				log.Printf("CONN %s: sniff nil (%v), assume BHTTP", c.RemoteAddr(), err)
 			}
-			// timeout sem dados — assume BHTTP
-			log.Printf("CONN %s: sniff nil (timeout sem dados), assume BHTTP", c.RemoteAddr())
 		}
 	}
 	var sessForDrop *Session
@@ -1722,6 +1837,7 @@ func handleConn(c net.Conn, dest string, fallback string) {
 			if h, _, err := net.SplitHostPort(ra); err == nil {
 				ra = h
 			}
+			markBHP(ra)
 			sess = getOrCreateSession(key, dest, ra)
 			sessForDrop = sess
 		}
