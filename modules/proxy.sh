@@ -87,7 +87,7 @@ _proxy_list_ports(){
 # ── Abrir porta ──────────────────────────────────────────────
 
 _proxy_write_service(){
-    local tipo="$1" porta="$2" destino="$3"
+    local tipo="$1" porta="$2" destino="$3" extra="${4:-}"
     # O binario 'proxy' (WebSocket) responde 101 a cliente silencioso por
     # padrao (~50ms), equivalente ao --silent-ws do proxy unificado.
     # Nunca usar --no-immediate-101 nas portas criadas por aqui.
@@ -95,7 +95,7 @@ _proxy_write_service(){
     bin=$(_proxy_bin "$tipo")
     sn=$(_proxy_svc_name "$tipo" "$porta")
 
-    local exec_cmd="${bin} --port ${porta} --to ${destino}"
+    local exec_cmd="${bin} --port ${porta} --to ${destino}${extra}"
 
     cat > "/etc/systemd/system/${sn}.service" << SVC
 [Unit]
@@ -154,7 +154,20 @@ proxy_open_port(){
         fi
     fi
 
-    _proxy_write_service "$tipo" "$porta" "$destino"
+    # O xhttpssh tem dois formatos de fluxo. O app novo (v4.6.5+) usa
+    # frames/prefixo e exige --new-app; sem a flag ele responde SSH cru
+    # (modo antigo) e o app novo fica sem conexao.
+    local xhttp_extra=""
+    if [[ "$tipo" == "xhttp" ]]; then
+        echo " Formato do app cliente:"
+        echo "   1) App novo (v4.6.5+) [padrao]"
+        echo "   2) App antigo (SSH cru)"
+        local appfmt
+        read -p " Opcao [1]: " appfmt
+        [[ "$appfmt" == "2" ]] || xhttp_extra=" --new-app"
+    fi
+
+    _proxy_write_service "$tipo" "$porta" "$destino" "$xhttp_extra"
     systemctl restart "$sn" >/dev/null 2>&1
     sleep 1
 
@@ -258,11 +271,32 @@ _proxy_type_menu(){
 # chunked, sem ler a requisição inteira em memória).
 
 PROXY_XHTTP2_BIN="$PROXY_BIN_DIR/xhttp2"
+PROXY_XHTTP2_TLS_BIN="$PROXY_BIN_DIR/xhttp2-tls"
 XHTTP2_SVC_PREFIX="vpnproxy-xhttp2"
 XHTTP2_CERT="$INSTALL_DIR/conf/xhttp_443_cert.pem"
 XHTTP2_KEY="$INSTALL_DIR/conf/xhttp_443_key.pem"
+XHTTP2_INTERNAL_MIN=39000
+XHTTP2_INTERNAL_MAX=39999
 
 proxy_xhttp2_is_installed(){ [[ -x "$PROXY_XHTTP2_BIN" ]]; }
+proxy_xhttp2_tls_is_installed(){ [[ -x "$PROXY_XHTTP2_TLS_BIN" ]]; }
+
+# O xhttp2 fala HTTP/1.1. Para o app XHTTP com TLS (que exige HTTP/2),
+# o binario xhttp2-tls expoe TLS+h2 na porta publica e conversa com o
+# xhttp2 em loopback numa porta interna. Escolhe uma porta livre e que
+# ainda nao pertença a outro servico XHTTP2.
+_xhttp2_pick_internal_port(){
+    local pub="$1" p
+    for (( p = XHTTP2_INTERNAL_MIN; p <= XHTTP2_INTERNAL_MAX; p++ )); do
+        [[ "$p" == "$pub" ]] && continue
+        ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}$" && continue
+        grep -RqsE -- "(127\\.0\\.0\\.1:${p}([^0-9]|$)|--backend-port[ =]${p}([^0-9]|$))" \
+            /etc/systemd/system/${XHTTP2_SVC_PREFIX}-*.service 2>/dev/null && continue
+        echo "$p"
+        return 0
+    done
+    return 1
+}
 
 _xhttp2_list(){
     for f in /etc/systemd/system/${XHTTP2_SVC_PREFIX}-*.service; do
@@ -270,7 +304,10 @@ _xhttp2_list(){
         local porta mode status
         local sn; sn=$(basename "$f" .service)
         porta="${sn##*-}"
-        if grep -q -- '--tls-port' "$f"; then
+        if grep -q -- 'xhttp2-tls' "$f"; then
+            mode="TLS-H2"
+        elif grep -q -- '--tls-port' "$f"; then
+            # unit antiga: xhttp2 direto em TLS (sem HTTP/2)
             mode="TLS"
         else
             mode="HTTP"
@@ -286,21 +323,31 @@ _xhttp2_list(){
 
 xhttp2_self_test(){
     local porta="$1" mode="$2"
-    local url proto code
-    if [[ "$mode" == "TLS" ]]; then
+    local url proto h2 code ver out
+    if [[ "$mode" == "TLS" || "$mode" == "TLS-H2" ]]; then
         url="https://127.0.0.1:${porta}/"
         proto="--insecure"
     else
         url="http://127.0.0.1:${porta}/"
         proto=""
     fi
-    code=$(curl -s -o "/tmp/xhttp2_test_${porta}" -w "%{http_code}" $proto --max-time 6 "$url" 2>/dev/null)
+    # Em TLS-H2 exigimos HTTP/2 de verdade; e o que o app usa.
+    h2=""
+    [[ "$mode" == "TLS-H2" ]] && h2="--http2"
+
+    out=$(curl -s -o "/tmp/xhttp2_test_${porta}" -w "%{http_code} %{http_version}" $proto $h2 --max-time 6 "$url" 2>/dev/null)
+    code="${out%% *}"
+    ver="${out##* }"
     if [[ "$code" == "400" ]] && grep -q "missing X-Session-ID header" "/tmp/xhttp2_test_${porta}" 2>/dev/null; then
-        ok "Porta ${porta}: browser recebe HTTP 400 \"missing X-Session-ID header\" (igual à referência)"
+        if [[ "$mode" == "TLS-H2" && "$ver" != "2" ]]; then
+            fail "Porta ${porta}: ALPN h2 nao negociado (HTTP/${ver}); app XHTTP com TLS vai falhar."
+        else
+            ok "Porta ${porta}: HTTP 400 \"missing X-Session-ID header\" (HTTP/${ver})"
+        fi
     elif [[ -z "$code" ]]; then
         fail "Porta ${porta}: sem resposta (serviço parado?)"
     else
-        fail "Porta ${porta}: resposta inesperada (HTTP ${code})"
+        fail "Porta ${porta}: resposta inesperada (HTTP ${code}, versao ${ver})"
     fi
     rm -f "/tmp/xhttp2_test_${porta}"
 }
@@ -331,7 +378,11 @@ xhttp2_open_port(){
     read -p " Usar TLS? [s/N]: " tlss
     local exec_cmd mode
     if [[ "$tlss" =~ ^[sS]$ ]]; then
-        mode="TLS"
+        mode="TLS-H2"
+        if ! proxy_xhttp2_tls_is_installed; then
+            fail "Binário xhttp2-tls não encontrado: $PROXY_XHTTP2_TLS_BIN (reinstale o VPNManager)."
+            pause; return
+        fi
         if [[ ! -f "$XHTTP2_CERT" || ! -f "$XHTTP2_KEY" ]]; then
             echo " Gerando certificado autoassinado..."
             openssl req -x509 -newkey rsa:2048 -keyout "$XHTTP2_KEY" \
@@ -342,7 +393,14 @@ xhttp2_open_port(){
             }
             chmod 600 "$XHTTP2_KEY"
         fi
-        exec_cmd="${PROXY_XHTTP2_BIN} --tls-port ${porta} --tls-cert ${XHTTP2_CERT} --tls-key ${XHTTP2_KEY} --to 22"
+        local internal
+        internal=$(_xhttp2_pick_internal_port "$porta") || {
+            fail "Nenhuma porta interna livre para o backend XHTTP (${XHTTP2_INTERNAL_MIN}-${XHTTP2_INTERNAL_MAX})."
+            pause; return
+        }
+        # xhttp2-tls sobe o xhttp2 em 127.0.0.1:${internal} e publica
+        # TLS+HTTP/2 na porta escolhida (h2 -> HTTP/1.1 no backend).
+        exec_cmd="${PROXY_XHTTP2_TLS_BIN} --tls-port 0.0.0.0:${porta} --tls-cert ${XHTTP2_CERT} --tls-key ${XHTTP2_KEY} --backend-port ${internal} --to 22 --xhttp2-bin ${PROXY_XHTTP2_BIN}"
     else
         mode="HTTP"
         exec_cmd="${PROXY_XHTTP2_BIN} --port ${porta} --to 22"
@@ -373,8 +431,8 @@ SVC
         echo
         echo -e " ${C_YELLOW}Teste: abra no navegador ${C_CYAN}http://$(get_ip 2>/dev/null):${porta}/${C_NC}"
         echo -e " ${C_YELLOW}Deve aparecer: ${C_CYAN}\"missing X-Session-ID header\"${C_NC}"
-        if [[ "$mode" == "TLS" ]]; then
-            echo -e " ${C_YELLOW}(https://$(get_ip 2>/dev/null):${porta}/)${C_NC}"
+        if [[ "$mode" == TLS* ]]; then
+            echo -e " ${C_YELLOW}(https://$(get_ip 2>/dev/null):${porta}/ — TLS com ALPN HTTP/2)${C_NC}"
         fi
     else
         fail "Falha ao iniciar $sn"

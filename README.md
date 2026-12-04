@@ -9,6 +9,12 @@ cd vpnmanager-lite<br>
 ./install.sh<br>
 menuvpn<br>
 
+Também é possível baixar **somente** o `install.sh` (por exemplo em `/root`) e
+executá-lo: se `modules/`, `bin/<arch>/` ou `systemd/` estiverem ausentes, o
+próprio instalador baixa o repositório completo (`git clone`, com fallback para
+o tarball do GitHub) e reinicia a instalação automaticamente. Para testar uma
+branch específica, use `VPNMANAGER_BRANCH=<branch> ./install.sh`.
+
 ## Interface do menu (25/11/2026)
 
 O `menuvpn` segue o padrão visual do VTProxy/SSHPlus:
@@ -151,11 +157,24 @@ A opção 9 chama `proxy_menu` e apenas cria
 - subopção **1) WebSocket** → `/etc/VPNManager/bin/proxy` (**proxy novo patched**)
 - subopção **2) TLS/SSL** → `/etc/VPNManager/bin/sslproxy`
 - subopção **3) SSH XHTTP** → `/etc/VPNManager/bin/xhttpssh`
+- subopção **5) XHTTP (em Teste)** → `/etc/VPNManager/bin/xhttp2` (HTTP) ou
+  `/etc/VPNManager/bin/xhttp2-tls` (TLS com ALPN HTTP/2)
 
 O WebSocket manual já responde `101` para cliente silencioso em ~50ms
 (comportamento equivalente ao `--silent-ws`); as portas criadas aqui nunca
-usam `--no-immediate-101`. TLS/SSL e XHTTP não têm esse conceito e ficam
-inalterados.
+usam `--no-immediate-101`. TLS/SSL não têm esse conceito.
+
+No **SSH XHTTP** (subopção 3) o instalador pergunta o formato do app cliente:
+
+- **1) App novo (v4.6.5+) [padrão]** → adiciona `--new-app` ao `xhttpssh`
+  (fluxo em frames/SSE esperado pelo app atual);
+- **2) App antigo (SSH cru)** → mantém o modo antigo.
+
+No **XHTTP (em Teste)** (subopção 5), ao escolher TLS o painel sobe o backend
+`xhttp2` em `127.0.0.1:<porta interna 39000-39999>` e publica TLS com ALPN
+`h2` via `xhttp2-tls`, que traduz HTTP/2 → HTTP/1.1. Sem isso o app novo
+falhava com `xhttp requires HTTP/2: http/1.1` porque o `xhttp2` só negocia
+HTTP/1.1 no TLS. O autoteste da porta exige HTTP/2 real no modo TLS.
 
 Ela não configura o app nem o BHTTP automaticamente e recusa uma porta já
 aberta/em uso (não dá para reabrir a 8080). Para a porta 80, use a opção 10
@@ -492,3 +511,45 @@ Validacao:
 Rollback: `/root/vpnmanager_prod_backup/wstune_20261204125340/ROLLBACK.txt`
 (134) e `/root/vpnmanager_prod_backup/reinstall_v2_20261204130637/ROLLBACK.txt`
 (167).
+
+### PATCH14: auto-bootstrap do instalador e XHTTP HTTP/2 (04/12/2026)
+
+Problema 1 — `./install.sh` copiado sozinho para `/root` abortava em
+`Validando origem do instalador` porque `modules/`, `bin/<arch>/` e
+`systemd/` não existiam ao lado dele.
+
+- `install.sh`: nova função `bootstrap_if_incomplete` executada antes das
+  etapas. Se faltar qualquer arquivo obrigatório, baixa o repositório
+  (`git clone --depth=1`, fallback para tarball) e reexecuta o instalador
+  baixado (`VPNMANAGER_BOOTSTRAPPED=1` evita loop).
+- URLs configuráveis: `VPNMANAGER_REPO_URL`, `VPNMANAGER_BRANCH`,
+  `VPNMANAGER_ARCHIVE_URL`. O fallback de tarball é derivado do
+  `VPNMANAGER_REPO_URL` (funciona em fork/espelho GitHub) e não baixa o
+  upstream errado se o repositório for local/privado.
+- `vpnmanager-lite_tar.gz` regenerado com `install.sh`, módulos, units,
+  `conf/`, `scripts/` e `src/`; os binários continuam vindo do repositório
+  (o bootstrap resolve a arquitetura automaticamente).
+
+Problema 2 — opção **9 → 3 (SSH XHTTP)** não conectava no app novo.
+
+- `xhttpssh` agora pergunta o formato do app e usa `--new-app` por padrão
+  (frames/SSE do app v4.6.5+). A unit pública `vpnproxy-xhttp-8443`
+  (backend de 80/8080) também passou a usar `--new-app`.
+
+Problema 3 — opção **9 → 5 (XHTTP em Teste)** com TLS falhava no app com
+`xhttp requires HTTP/2: http/1.1`.
+
+- novo binário `bin/<arch>/xhttp2-tls` (`src/xhttp2tls`): sobe o `xhttp2`
+  em loopback (HTTP/1.1) e expõe TLS com ALPN `h2` na porta pública,
+  proxeando HTTP/2 → HTTP/1.1 com streaming imediato.
+- `modules/proxy.sh`: modo TLS escolhe porta interna livre em
+  `39000-39999`, grava a unit `vpnproxy-xhttp2-<porta>` com `xhttp2-tls`,
+  lista o modo como `TLS-H2` e o autoteste exige `HTTP/2`.
+- o filho `xhttp2` é encerrado junto do `xhttp2-tls` (SIGTERM/Pdeathsig),
+  evitando porta interna presa em restart.
+
+Validação local (aarch64): `xhttp2-tls` responde HTTP/2 com
+`400 missing X-Session-ID header`, streaming com `X-Session-ID`/`X-Http-Sid`
+funciona, e o backend loopback é liberado ao parar o serviço. Bootstrap
+testado com clone local, fallback por tarball HTTP e cenário sem download
+(erro claro, sem instalar o upstream errado).

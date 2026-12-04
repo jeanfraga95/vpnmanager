@@ -132,7 +132,10 @@ After=network.target ssh.service
 
 [Service]
 Type=simple
-ExecStart=$XHTTP_BIN --port 8443 --to 22
+# --new-app: o app atual (v4.6.5+) usa o formato em frames; sem a flag o
+# xhttpssh responde no modo antigo (SSH cru) e o XHTTP via 80/8080/8443
+# nao autentica no app novo.
+ExecStart=$XHTTP_BIN --port 8443 --to 22 --new-app
 Restart=always
 RestartSec=3
 LimitNOFILE=1000000

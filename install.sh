@@ -62,6 +62,97 @@ REQUIRED_MODULES=(
 # Units publicas do proxy unificado (copiadas para /etc/systemd/system).
 UNIFIED_UNITS=(vpnproxy-unified.service vpnproxy-unified-8080.service)
 
+# Repositorio usado para auto-bootstrap quando o install.sh e executado
+# sozinho (ex.: baixado em /root). Pode ser sobrescrito por variavel de
+# ambiente em testes/homologacao.
+REPO_URL="${VPNMANAGER_REPO_URL:-https://github.com/jeanfraga95/vpnmanager.git}"
+REPO_BRANCH="${VPNMANAGER_BRANCH:-main}"
+
+# Deriva a URL do tarball a partir do REPO_URL (nao fixa no repo oficial),
+# para que forks/espelhos nao caiam no GitHub errado quando o git clone
+# falha. Repos nao-GitHub nao tem fallback de tarball.
+_archive_url_for_repo(){
+    local url="${1%.git}" p
+    case "$url" in
+        https://github.com/*|http://github.com/*) p="${url#*github.com/}" ;;
+        git@github.com:*)                        p="${url#git@github.com:}" ;;
+        *) echo ""; return 0 ;;
+    esac
+    echo "https://codeload.github.com/${p}/tar.gz/refs/heads/${REPO_BRANCH}"
+}
+ARCHIVE_URL="${VPNMANAGER_ARCHIVE_URL:-$(_archive_url_for_repo "$REPO_URL")}"
+
+# Lista os arquivos obrigatorios ausentes no diretorio do instalador.
+_source_missing(){
+    local m arch
+    [[ -f "$SCRIPT_DIR/menu.sh" ]] || echo "menu.sh"
+    for m in "${REQUIRED_MODULES[@]}"; do
+        [[ -f "$SCRIPT_DIR/modules/$m" ]] || echo "modules/$m"
+    done
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64) arch="x86_64" ;;
+        aarch64|arm64) arch="aarch64" ;;
+    esac
+    [[ -d "$SCRIPT_DIR/bin/$arch" ]] || echo "bin/$arch"
+    [[ -f "$SCRIPT_DIR/bin/$arch/vpnproxy-unified" ]] || echo "bin/$arch/vpnproxy-unified"
+    local u
+    for u in "${UNIFIED_UNITS[@]}"; do
+        [[ -f "$SCRIPT_DIR/systemd/$u" ]] || echo "systemd/$u"
+    done
+}
+
+# Se o install.sh foi baixado sozinho (sem modules/bin/systemd), baixa o
+# repositorio completo e reinicia o instalador de dentro dele. Antes isso
+# abortava com "Instalador incompleto" e obrigava o usuario a clonar o repo.
+bootstrap_if_incomplete(){
+    local missing=()
+    mapfile -t missing < <(_source_missing)
+    (( ${#missing[@]} )) || return 0
+
+    # Evita loop: se ja reiniciamos uma vez, deixa a validacao normal
+    # mostrar exatamente o que continua faltando.
+    [[ "${VPNMANAGER_BOOTSTRAPPED:-0}" == "1" ]] && return 0
+
+    echo -e "${Y}[INFO]${NC} Instalador sem os modulos; baixando repositorio..."
+    echo -e "       ${C}${REPO_URL}${NC} (${REPO_BRANCH})"
+
+    local tmp ok=0 archive
+    tmp="$(mktemp -d /tmp/vpnmanager_bootstrap.XXXXXX 2>/dev/null)" || return 0
+    archive="$tmp/repo.tar.gz"
+
+    if command -v git >/dev/null 2>&1; then
+        if git clone --depth=1 --branch "$REPO_BRANCH" "$REPO_URL" "$tmp/repo" >>"$LOG_FILE" 2>&1; then
+            ok=1
+        fi
+    fi
+
+    if (( ! ok )) && [[ -n "$ARCHIVE_URL" ]]; then
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL "$ARCHIVE_URL" -o "$archive" >>"$LOG_FILE" 2>&1 || true
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO "$archive" "$ARCHIVE_URL" >>"$LOG_FILE" 2>&1 || true
+        fi
+        if [[ -s "$archive" ]]; then
+            mkdir -p "$tmp/repo"
+            if tar -xzf "$archive" -C "$tmp/repo" --strip-components=1 >>"$LOG_FILE" 2>&1; then
+                ok=1
+            fi
+        fi
+    fi
+
+    if (( ok )) && [[ -f "$tmp/repo/install.sh" ]]; then
+        echo -e "${G}[OK]${NC} Repositorio baixado em ${tmp}/repo; reiniciando instalador."
+        export VPNMANAGER_BOOTSTRAPPED=1
+        export VPNMANAGER_BOOTSTRAP_DIR="$tmp/repo"
+        exec bash "$tmp/repo/install.sh" "$@"
+    fi
+
+    echo -e "${Y}[AVISO]${NC} Nao foi possivel baixar o repositorio automaticamente." >&2
+    echo -e "        Clone manualmente e rode: cd vpnmanager && bash install.sh" >&2
+    return 0
+}
+
 draw_progress(){
     local pct=$(( CUR_STEP * 100 / TOTAL_STEPS ))
     local filled=$(( pct / 2 ))
@@ -88,21 +179,8 @@ run_step(){
 # ── Passo 0: validar o diretorio de origem ─────────────────
 
 step_validate_source(){
-    local missing=() m arch
-    [[ -f "$SCRIPT_DIR/menu.sh" ]] || missing+=("menu.sh")
-    for m in "${REQUIRED_MODULES[@]}"; do
-        [[ -f "$SCRIPT_DIR/modules/$m" ]] || missing+=("modules/$m")
-    done
-    arch="$(uname -m)"
-    case "$arch" in
-        x86_64|amd64) arch="x86_64" ;;
-        aarch64|arm64) arch="aarch64" ;;
-    esac
-    [[ -d "$SCRIPT_DIR/bin/$arch" ]] || missing+=("bin/$arch")
-    [[ -f "$SCRIPT_DIR/bin/$arch/vpnproxy-unified" ]] || missing+=("bin/$arch/vpnproxy-unified")
-    for u in "${UNIFIED_UNITS[@]}"; do
-        [[ -f "$SCRIPT_DIR/systemd/$u" ]] || missing+=("systemd/$u")
-    done
+    local missing=()
+    mapfile -t missing < <(_source_missing)
 
     if (( ${#missing[@]} )); then
         echo
@@ -238,7 +316,7 @@ step_proxy_bin(){
     # rename não mexe no inode em uso, só troca a entrada do
     # diretório), diferente de 'cp' direto no destino.
     local name
-    for name in proxy sslproxy xhttpssh checkuser bhttpssh_dtp xhttp2 hcr-server hcr-dispatcher vpnproxy-unified; do
+    for name in proxy sslproxy xhttpssh checkuser bhttpssh_dtp xhttp2 xhttp2-tls hcr-server hcr-dispatcher vpnproxy-unified; do
         if [[ -f "$src/$name" ]]; then
             cp "$src/$name" "$INSTALL_DIR/bin/${name}.new"
             chmod +x "$INSTALL_DIR/bin/${name}.new"
@@ -497,6 +575,8 @@ step_verify_install(){
 }
 
 # ── Execução ─────────────────────────────────────────────────
+
+bootstrap_if_incomplete "$@"
 
 echo -e "${C}Instalando VPNManager Lite...${NC}"
 echo
