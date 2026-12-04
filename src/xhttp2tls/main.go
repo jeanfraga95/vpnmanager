@@ -23,15 +23,23 @@ import (
 // (HTTP/1.1) e expoe TLS+HTTP/2 na porta publica, traduzindo h2 -> h1.
 func main() {
 	tlsPort := flag.String("tls-port", "", "endereco TLS publico (ex: 0.0.0.0:443)")
+	plainPort := flag.String("plain-port", "", "endereco HTTP publico sem TLS (ex: 0.0.0.0:8080)")
 	cert := flag.String("tls-cert", "", "certificado PEM")
 	key := flag.String("tls-key", "", "chave PEM")
 	backendPort := flag.String("backend-port", "", "porta loopback do xhttp2")
 	to := flag.String("to", "22", "destino SSH")
 	xhttp2Bin := flag.String("xhttp2-bin", "/etc/VPNManager/bin/xhttp2", "binario xhttp2")
+	reorder := flag.Bool("reorder-uploads", true, "ordena uploads X-Http-Seq por X-Http-Sid")
 	flag.Parse()
 
-	if *tlsPort == "" || *cert == "" || *key == "" || *backendPort == "" {
-		log.Fatal("xhttp2-tls: --tls-port, --tls-cert, --tls-key e --backend-port sao obrigatorios")
+	if (*tlsPort == "") == (*plainPort == "") {
+		log.Fatal("xhttp2-tls: informe exatamente um de --tls-port ou --plain-port")
+	}
+	if *tlsPort != "" && (*cert == "" || *key == "") {
+		log.Fatal("xhttp2-tls: --tls-cert e --tls-key sao obrigatorios com --tls-port")
+	}
+	if *backendPort == "" {
+		log.Fatal("xhttp2-tls: --backend-port e obrigatorio")
 	}
 	if _, err := os.Stat(*xhttp2Bin); err != nil {
 		log.Fatalf("xhttp2-tls: binario ausente: %s", *xhttp2Bin)
@@ -95,15 +103,28 @@ func main() {
 		w.WriteHeader(http.StatusBadGateway)
 	}
 
+	var handler http.Handler = proxy
+	if *reorder {
+		handler = newReorderUploads(proxy)
+	}
+
+	addr := *plainPort
+	if *tlsPort != "" {
+		addr = *tlsPort
+	}
 	srv := &http.Server{
-		Addr:              *tlsPort,
-		Handler:           proxy,
+		Addr:              addr,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig: &tls.Config{
+	}
+	if *tlsPort != "" {
+		srv.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			NextProtos: []string{"h2", "http/1.1"},
-		},
+		}
+		log.Printf("xhttp2-tls: TLS/HTTP2 em %s -> %s (xhttp2 HTTP/1.1, reorder=%v)", *tlsPort, backend, *reorder)
+		log.Fatal(srv.ListenAndServeTLS(*cert, *key))
 	}
-	log.Printf("xhttp2-tls: TLS/HTTP2 em %s -> %s (xhttp2 HTTP/1.1)", *tlsPort, backend)
-	log.Fatal(srv.ListenAndServeTLS(*cert, *key))
+	log.Printf("xhttp2-tls: HTTP em %s -> %s (xhttp2 HTTP/1.1, reorder=%v)", *plainPort, backend, *reorder)
+	log.Fatal(srv.ListenAndServe())
 }

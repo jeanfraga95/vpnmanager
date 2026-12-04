@@ -26,6 +26,12 @@
 #   - POST com header X-Session-ID -> 204 (upload) / 404 se sessão não existe
 # Upload otimizado: corpo do POST enviado direto ao SSH em chunkes
 # (buffer 1 MB, sem acumular a requisição inteira em memória).
+#
+# O xhttp2 aceita também o modo app (X-Http-Sid/X-Http-Seq/X-Http-Mode),
+# mas escreve no SSH na ordem de chegada. Como o app manda os POSTs em
+# paralelo, o KEX quebra com "invalid protocol(kex): 3". O helper
+# 'xhttp2-tls' fica na frente (TLS-H2 ou HTTP) e reordena os uploads por
+# X-Http-Seq antes de repassar ao xhttp2.
 #============================================================
 source "$INSTALL_DIR/modules/common.sh"
 
@@ -304,7 +310,10 @@ _xhttp2_list(){
         local porta mode status
         local sn; sn=$(basename "$f" .service)
         porta="${sn##*-}"
-        if grep -q -- 'xhttp2-tls' "$f"; then
+        if grep -q -- '--plain-port' "$f"; then
+            # helper novo: xhttp2-tls faz o front HTTP e reordena uploads
+            mode="HTTP"
+        elif grep -q -- 'xhttp2-tls' "$f"; then
             mode="TLS-H2"
         elif grep -q -- '--tls-port' "$f"; then
             # unit antiga: xhttp2 direto em TLS (sem HTTP/2)
@@ -375,14 +384,21 @@ xhttp2_open_port(){
         pause; return
     fi
 
+    if ! proxy_xhttp2_tls_is_installed; then
+        fail "Binário xhttp2-tls não encontrado: $PROXY_XHTTP2_TLS_BIN (reinstale o VPNManager)."
+        pause; return
+    fi
+
+    local internal
+    internal=$(_xhttp2_pick_internal_port "$porta") || {
+        fail "Nenhuma porta interna livre para o backend XHTTP (${XHTTP2_INTERNAL_MIN}-${XHTTP2_INTERNAL_MAX})."
+        pause; return
+    }
+
     read -p " Usar TLS? [s/N]: " tlss
     local exec_cmd mode
     if [[ "$tlss" =~ ^[sS]$ ]]; then
         mode="TLS-H2"
-        if ! proxy_xhttp2_tls_is_installed; then
-            fail "Binário xhttp2-tls não encontrado: $PROXY_XHTTP2_TLS_BIN (reinstale o VPNManager)."
-            pause; return
-        fi
         if [[ ! -f "$XHTTP2_CERT" || ! -f "$XHTTP2_KEY" ]]; then
             echo " Gerando certificado autoassinado..."
             openssl req -x509 -newkey rsa:2048 -keyout "$XHTTP2_KEY" \
@@ -393,17 +409,14 @@ xhttp2_open_port(){
             }
             chmod 600 "$XHTTP2_KEY"
         fi
-        local internal
-        internal=$(_xhttp2_pick_internal_port "$porta") || {
-            fail "Nenhuma porta interna livre para o backend XHTTP (${XHTTP2_INTERNAL_MIN}-${XHTTP2_INTERNAL_MAX})."
-            pause; return
-        }
         # xhttp2-tls sobe o xhttp2 em 127.0.0.1:${internal} e publica
         # TLS+HTTP/2 na porta escolhida (h2 -> HTTP/1.1 no backend).
         exec_cmd="${PROXY_XHTTP2_TLS_BIN} --tls-port 0.0.0.0:${porta} --tls-cert ${XHTTP2_CERT} --tls-key ${XHTTP2_KEY} --backend-port ${internal} --to 22 --xhttp2-bin ${PROXY_XHTTP2_BIN}"
     else
         mode="HTTP"
-        exec_cmd="${PROXY_XHTTP2_BIN} --port ${porta} --to 22"
+        # Mesmo no HTTP puro o helper fica na frente para reordenar os
+        # uploads X-Http-Seq (o xhttp2 sozinho quebra o KEX do app novo).
+        exec_cmd="${PROXY_XHTTP2_TLS_BIN} --plain-port 0.0.0.0:${porta} --backend-port ${internal} --to 22 --xhttp2-bin ${PROXY_XHTTP2_BIN}"
     fi
 
     cat > "/etc/systemd/system/${sn}.service" << SVC

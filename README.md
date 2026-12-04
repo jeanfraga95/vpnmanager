@@ -176,8 +176,8 @@ A opção 9 chama `proxy_menu` e apenas cria
 - subopção **1) WebSocket** → `/etc/VPNManager/bin/proxy` (**proxy novo patched**)
 - subopção **2) TLS/SSL** → `/etc/VPNManager/bin/sslproxy`
 - subopção **3) SSH XHTTP** → `/etc/VPNManager/bin/xhttpssh`
-- subopção **5) XHTTP (em Teste)** → `/etc/VPNManager/bin/xhttp2` (HTTP) ou
-  `/etc/VPNManager/bin/xhttp2-tls` (TLS com ALPN HTTP/2)
+- subopção **5) XHTTP (em Teste)** → `/etc/VPNManager/bin/xhttp2-tls` na frente
+  do `xhttp2` (HTTP puro ou TLS com ALPN HTTP/2)
 
 O WebSocket manual já responde `101` para cliente silencioso em ~50ms
 (comportamento equivalente ao `--silent-ws`); as portas criadas aqui nunca
@@ -189,11 +189,15 @@ No **SSH XHTTP** (subopção 3) o instalador pergunta o formato do app cliente:
   (fluxo em frames/SSE esperado pelo app atual);
 - **2) App antigo (SSH cru)** → mantém o modo antigo.
 
-No **XHTTP (em Teste)** (subopção 5), ao escolher TLS o painel sobe o backend
-`xhttp2` em `127.0.0.1:<porta interna 39000-39999>` e publica TLS com ALPN
-`h2` via `xhttp2-tls`, que traduz HTTP/2 → HTTP/1.1. Sem isso o app novo
-falhava com `xhttp requires HTTP/2: http/1.1` porque o `xhttp2` só negocia
-HTTP/1.1 no TLS. O autoteste da porta exige HTTP/2 real no modo TLS.
+No **XHTTP (em Teste)** (subopção 5), o painel sobe o backend `xhttp2` em
+`127.0.0.1:<porta interna 39000-39999>` e usa o `xhttp2-tls` como frente, em
+TLS com ALPN `h2` ou HTTP puro. Além de traduzir HTTP/2 → HTTP/1.1 no modo
+TLS (sem isso o app falhava com `xhttp requires HTTP/2: http/1.1`), o helper
+reordena os POSTs de upload pelo `X-Http-Seq` de cada `X-Http-Sid`. O app
+novo manda vários POSTs em paralelo; sem essa ordenação o `xhttp2` escrevia
+o KEXINIT antes do banner SSH e o app falhava com
+`invalid protocol(kex): 3`. O autoteste da porta exige HTTP/2 real no modo
+TLS.
 
 Ela não configura o app nem o BHTTP automaticamente e recusa uma porta já
 aberta/em uso (não dá para reabrir a 8080). Para a porta 80, use a opção 10
@@ -572,3 +576,30 @@ Validação local (aarch64): `xhttp2-tls` responde HTTP/2 com
 funciona, e o backend loopback é liberado ao parar o serviço. Bootstrap
 testado com clone local, fallback por tarball HTTP e cenário sem download
 (erro claro, sem instalar o upstream errado).
+
+### PATCH15: reordenação do upload no XHTTP (em Teste) (04/12/2026)
+
+Problema — opção **9 → 5 (XHTTP em Teste)** conectava mas o app caía com
+`invalid protocol(kex): 3` e ficava sem ping.
+
+- captura no loopback `xhttp2-tls -> xhttp2` mostrou o app novo enviando o
+  banner SSH em `X-Http-Seq: 0` e o KEXINIT em `X-Http-Seq: 1` em POSTs
+  paralelos (HTTP/2).
+- o `xhttp2` escrevia no SSH na ordem de chegada; quando o seq 1 chegava
+  antes do 0, o `sshd` recebia binário antes do banner
+  (`banner line contains invalid characters`, `Bad packet length`) e o KEX
+  falhava. Uma sessão podia autenticar e as outras paralelas corrompiam.
+- `src/xhttp2tls/reorder.go`: middleware que bufferiza os uploads do app
+  (`X-Http-Sid` + `X-Http-Mode: upload` + `X-Http-Seq`), espera o próximo
+  seq por sessão e só então repassa ao `xhttp2`. Download/SSE e o protocolo
+  de referência (`X-Session-ID`) passam direto.
+- `xhttp2-tls` ganhou `--plain-port` (HTTP puro) além de `--tls-port`
+  (TLS-H2); nos dois modos o `xhttp2` roda em loopback e o helper faz a
+  frente. `modules/proxy.sh` passou a usar o helper também no modo sem TLS,
+  escolhe porta interna em `39000-39999` e lista o modo como `HTTP`.
+- `--reorder-uploads` (padrão `true`) permite desligar para diagnóstico.
+
+Validação local (aarch64): com `seq 1` chegando antes do `seq 0`, o backend
+recebeu `seq 0` e depois `seq 1`; sem o reorder recebeu na ordem invertida.
+TLS 1.3 + ALPN `h2` e HTTP puro validados. No VPS `134.65.24.126` a porta
+`9443` foi testada com o app e o ping subiu.
