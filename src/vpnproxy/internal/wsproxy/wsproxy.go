@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // proxygo — reescrita em Go do proxy CloudJF da porta 8080.
@@ -41,6 +43,61 @@ type Config struct {
 	SNIAllow     string
 	AuthToken    string
 	Silent       bool // envia 101 sem esperar o 1o read (cliente silencioso)
+}
+
+var (
+	wsBufPool8K  = sync.Pool{New: func() any { b := make([]byte, 8192); return &b }}
+	wsBufPool32K = sync.Pool{New: func() any { b := make([]byte, 32768); return &b }}
+)
+
+func getBuf8K() *[]byte { return wsBufPool8K.Get().(*[]byte) }
+func putBuf8K(p *[]byte) {
+	if p != nil {
+		wsBufPool8K.Put(p)
+	}
+}
+func getBuf32K() *[]byte { return wsBufPool32K.Get().(*[]byte) }
+func putBuf32K(p *[]byte) {
+	if p != nil {
+		wsBufPool32K.Put(p)
+	}
+}
+
+func tcpRTT(c net.Conn) time.Duration {
+	tcp, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var rtt time.Duration
+	var gerr error
+	_ = raw.Control(func(fd uintptr) {
+		info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+		gerr = err
+		if err == nil && info != nil && info.Rtt > 0 {
+			rtt = time.Duration(info.Rtt) * time.Microsecond
+		}
+	})
+	if gerr != nil {
+		return 0
+	}
+	return rtt
+}
+
+func firstReadGrace(c net.Conn) time.Duration {
+	grace := 200 * time.Millisecond
+	if rtt := tcpRTT(c); rtt > 0 {
+		if g := 3 * rtt; g > grace {
+			grace = g
+		}
+	}
+	if grace > 1200*time.Millisecond {
+		grace = 1200 * time.Millisecond
+	}
+	return grace
 }
 
 type State uint8
@@ -95,7 +152,9 @@ func Serve(c net.Conn, cfg *Config) {
 	}()
 	setSockOpts(c, cfg.Keepalive)
 
-	buf := make([]byte, 8192)
+	bp := getBuf8K()
+	defer putBuf8K(bp)
+	buf := *bp
 	var n int
 	var err error
 	if cfg.Silent {
@@ -108,7 +167,7 @@ func Serve(c net.Conn, cfg *Config) {
 		p.state = stWSMagic
 		p.armMagicTimer()
 	} else {
-		c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		c.SetReadDeadline(time.Now().Add(firstReadGrace(c)))
 		n, err = c.Read(buf)
 		if n > 0 {
 			p.clientBuf = append(p.clientBuf, buf[:n]...)
@@ -149,6 +208,9 @@ func Serve(c net.Conn, cfg *Config) {
 				}
 			} else {
 				p.clientBuf = append(p.clientBuf, buf[:n]...)
+				if len(p.clientBuf) > 64*1024 {
+					return
+				}
 				if !p.processPreRelay() {
 					return
 				}
@@ -562,7 +624,9 @@ func (p *proxyConn) startRelay(host string, port int, raw bool) bool {
 
 func (p *proxyConn) remoteLoop() {
 	defer p.close()
-	buf := make([]byte, 32768)
+	bp := getBuf32K()
+	defer putBuf32K(bp)
+	buf := *bp
 	for {
 		n, err := p.rmt.Read(buf)
 		if err != nil {
@@ -962,6 +1026,8 @@ func setSockOpts(c net.Conn, keepalive bool) {
 		return
 	}
 	tcp.SetNoDelay(true)
+	_ = tcp.SetReadBuffer(256 * 1024)
+	_ = tcp.SetWriteBuffer(256 * 1024)
 	if !keepalive {
 		return
 	}

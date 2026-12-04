@@ -95,7 +95,12 @@ _fw_allow(){
 # Garante que a unit unificada de uma porta esteja enable + ativa.
 _ensure_unified(){
     local port="$1" unit="$2"
-    [[ -f "/etc/systemd/system/${unit}.service" ]] || {
+    local dest="/etc/systemd/system/${unit}.service"
+    if [[ -L "$dest" && "$(readlink -f "$dest" 2>/dev/null)" == "/dev/null" ]]; then
+        warn "Unit ${unit}.service mascarada; porta ${port} preservada (mask mantido)."
+        return 0
+    fi
+    [[ -f "$dest" ]] || {
         warn "Unit ${unit}.service nao encontrada; nada a habilitar na porta ${port}."
         return 0
     }

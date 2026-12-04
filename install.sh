@@ -139,9 +139,19 @@ step_copy_modules(){
     ln -sf "$INSTALL_DIR/menu.sh" "$BIN_LINK"
 
     # Units do proxy unificado: o passo de portas habilita e inicia as duas.
-    local u
+    # Se uma unit estiver mascarada (symlink -> /dev/null, caso da porta 80
+    # em servidores com proto-server/dtproto), preserva o mask: um 'cp' por
+    # cima do symlink escreveria no /dev/null e a unit desapareceria.
+    local u dest
     for u in "${UNIFIED_UNITS[@]}"; do
-        cp "$SCRIPT_DIR/systemd/$u" "/etc/systemd/system/$u"
+        dest="/etc/systemd/system/$u"
+        if [[ -L "$dest" && "$(readlink -f "$dest" 2>/dev/null)" == "/dev/null" ]]; then
+            echo "  unit $u mascarada; mask preservado."
+            continue
+        fi
+        rm -f "$dest"
+        cp "$SCRIPT_DIR/systemd/$u" "$dest"
+        chmod 644 "$dest"
     done
 }
 
@@ -385,10 +395,12 @@ step_ssh_restart(){
 step_finish(){
     # instalar servico checkuser (binario VPNManager customizado)
     if [[ -f "$INSTALL_DIR/bin/checkuser" ]] || [[ -f "/usr/local/bin/checkuser" ]]; then
-        # copiar binario customizado
+        # copiar binario customizado (troca atomica: o checkuser pode estar
+        # em execucao e 'cp' direto falha com "Text file busy").
         if [[ -f "$INSTALL_DIR/bin/checkuser" ]]; then
-            cp "$INSTALL_DIR/bin/checkuser" /usr/local/bin/checkuser
-            chmod +x /usr/local/bin/checkuser
+            cp "$INSTALL_DIR/bin/checkuser" /usr/local/bin/.checkuser.new
+            chmod +x /usr/local/bin/.checkuser.new
+            mv -f /usr/local/bin/.checkuser.new /usr/local/bin/checkuser
         fi
 
         cat > /etc/systemd/system/checkuser.service <<'SVC'
@@ -407,7 +419,9 @@ WantedBy=multi-user.target
 SVC
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable checkuser 2>/dev/null || true
-        systemctl start checkuser 2>/dev/null || true
+        # restart garante que um checkuser ja em execucao passe a usar o
+        # binario novo (start sozinho e no-op se o servico ja esta ativo).
+        systemctl restart checkuser 2>/dev/null || true
     fi
     # health-check: reinicia automaticamente servicos que morrerem.
     # As units vem do repo via REQUIRED_MODULES (antes nao eram copiadas).
@@ -473,11 +487,12 @@ step_verify_install(){
     [[ -x "$INSTALL_DIR/bin/vpnproxy-unified" ]] || {
         echo "ERRO: $INSTALL_DIR/bin/vpnproxy-unified ausente."; return 1;
     }
-    local u
+    local u dest
     for u in "${UNIFIED_UNITS[@]}"; do
-        [[ -f "/etc/systemd/system/$u" ]] || {
-            echo "ERRO: unit /etc/systemd/system/$u ausente."; return 1;
-        }
+        dest="/etc/systemd/system/$u"
+        [[ -f "$dest" ]] && continue
+        [[ -L "$dest" && "$(readlink -f "$dest" 2>/dev/null)" == "/dev/null" ]] && continue
+        echo "ERRO: unit $dest ausente."; return 1
     done
 }
 

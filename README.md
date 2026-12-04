@@ -437,3 +437,58 @@ Validação na VPS `167.126.9.217`: `menuvpn` abre colorido, `hcr-server` e o
 timer ativos, QA `13/13` + `8/8` na `8080`, `proto-server` ativo com
 `sha256` inalterado, uninstall sem deixar artefatos e backup novo com ~30 KB.
 
+
+### PATCH13: tuning de buffers e janela adaptativa (04/12/2026)
+
+Objetivo: estabilizar BHTTP e o transporte **bhp** do HTTP Injector 7 em dados
+moveis, sem alterar o roteamento nem os protocolos ja suportados.
+
+O que mudou (`scripts/apply_ws_tune.py`, aplicado por
+`scripts/build_unified.py` em `src/vpnproxy/internal/wsproxy/wsproxy.go`):
+
+- buffers de copia de 256 KB;
+- pool de buffers de 8 KB (pequenos) e 32 KB (medios);
+- teto de 64 KB para `clientBuf`;
+- janela inicial adaptativa por RTT, com piso de 200 ms e teto de 1,2 s.
+
+O `mode 4` (probe de capacidade do HTTP Injector 7) responde exatamente o echo
+de 10 bytes; o lote legado `N x 1399` foi removido.
+
+Binarios publicados (e o que o instalador entrega/reinstala):
+
+- `bin/aarch64/vpnproxy-unified`:
+  `f2fc0603c4801b6cf14f6172215fa63eba8bd80d149dd3551ab7e76370f52ab0`
+- `bin/x86_64/vpnproxy-unified`:
+  `bbd585deb80fb72bc79ff2e889e2514a71b90fe0d7041bfffb80a48a6ab0f151`
+
+Build reproduzivel: `python3 scripts/build_unified.py` e, em
+`src/vpnproxy`, `GOTOOLCHAIN=local <go> build -o ... .` (arm64 com cgo, como em
+producao; amd64 estatico com `CGO_ENABLED=0`).
+
+Correcoes de reinstalacao/atualizacao (04/12/2026):
+
+- unit **mascarada** (`symlink -> /dev/null`, caso da porta 80 em servidores
+  com `proto-server`/dtproto) e preservada; antes o `cp` escrevia no
+  `/dev/null` e a verificacao final falhava;
+- `checkuser` em execucao: troca atomica com `mv` + `systemctl restart` (antes
+  o `cp` falhava com `Text file busy` e o binario antigo continuava em uso);
+- `local` com expansao de variavel separado, para nao quebrar sob `set -u`.
+
+Validacao:
+
+- **134:80** (producao): binario `f2fc0603...`, servico ativo,
+  `NRestarts=0`, `qa_mode4` 9/9, `qa_proxy` 13/13 e `test_adaptive` 8/8.
+- **167:8080** (reinstalacao sobre instalacao existente): atualizou
+  `288e4e81... -> f2fc0603...`, `install rc=0` em duas execucoes idempotentes,
+  mask da 80 preservado, `proto-server` (80/443) com PID e `sha256`
+  inalterados, `checkuser` reiniciado; QA 9/9 + 13/13 + 8/8.
+- **Instalacao limpa** em container LXD Ubuntu 22.04 aarch64: `INSTALL_RC=0`,
+  binario `f2fc0603...`, `menuvpn -> /etc/VPNManager/menu.sh`, servicos
+  `vpnproxy-unified` (80), `vpnproxy-unified-8080`, `vpnproxy-xhttp-8443`,
+  `hcr-server`, `sshd-bhttp`, `checkuser` e `xray` ativos, portas
+  80/8080/443/8443/18082/2223/2052 escutando; QA 9/9 + 13/13 em 80 e 8080,
+  `test_adaptive` 8/8.
+
+Rollback: `/root/vpnmanager_prod_backup/wstune_20261204125340/ROLLBACK.txt`
+(134) e `/root/vpnmanager_prod_backup/reinstall_v2_20261204130637/ROLLBACK.txt`
+(167).

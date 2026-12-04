@@ -350,6 +350,19 @@ if os.path.exists(PATCH12):
 else:
     print('AVISO: patch sniff-adaptive nao encontrado:', PATCH12)
 
+# 3m) tuning do caminho WS/BHTTP herdado do BHP: buffers de socket
+# 256KB, pool de buffers (menos GC), cap de clientBuf e janela inicial
+# adaptativa por RTT (piso 200ms/teto 1200ms) para WS movel lento.
+PATCH13 = os.path.join(SCRIPTS, 'apply_ws_tune.py')
+if os.path.exists(PATCH13):
+    import importlib.util
+    _spec13 = importlib.util.spec_from_file_location('apply_ws_tune', PATCH13)
+    _mod13 = importlib.util.module_from_spec(_spec13)
+    _spec13.loader.exec_module(_mod13)
+    _mod13.apply(DST)
+else:
+    print('AVISO: patch ws-tune nao encontrado:', PATCH13)
+
 # gofmt para manter o fonte versionado estavel entre rebuilds.
 import subprocess
 subprocess.check_call(['/usr/local/go/bin/gofmt', '-w',
