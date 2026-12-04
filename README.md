@@ -2,7 +2,26 @@
 
 Painel VPN + proxy CloudJF (WebSocket), BHTTP, TLS/SSL e SSH XHTTP.
 
-## Instalação rápida
+## Instalação / Atualização
+
+[**Baixar o instalador mais recente**](https://raw.githubusercontent.com/jeanfraga95/vpnmanager/main/install.sh)
+
+Para instalar ou atualizar uma VPS já existente em um único passo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jeanfraga95/vpnmanager/main/install.sh -o /root/install.sh
+bash /root/install.sh
+```
+
+O `install.sh` baixa automaticamente o repositório completo (módulos, binários
+e units) quando executado sozinho e pode ser rodado sobre uma instalação
+existente para atualizar. Para testar outra branch:
+
+```bash
+VPNMANAGER_BRANCH=nome-da-branch bash /root/install.sh
+```
+
+## Instalação rápida (pacote tar)
 
 tar xzf vpnmanager-lite_tar.gz <br>
 cd vpnmanager-lite<br>
