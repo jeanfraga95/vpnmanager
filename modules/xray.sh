@@ -171,7 +171,30 @@ write_xray_config(){
     # ── config final ───────────────────────────────────────────
     local final_config
     final_config=$(jq -n         --argjson inbound "$inbound_json"         '{ log: { loglevel: "warning" },
-           inbounds: [$inbound],
+           # API local de estatisticas consumida por online_users.sh.
+           # Precisa vir antes das regras de geoip:private, senao o
+           # proprio 127.0.0.1:8099 cai no bloqueio de IP privado.
+           api: { tag: "api", services: ["HandlerService", "LoggerService", "StatsService"] },
+           stats: {},
+           policy: {
+               levels: {
+                   "0": {
+                       statsUserUplink: true,
+                       statsUserDownlink: true,
+                       statsUserOnline: true
+                   }
+               }
+           },
+           inbounds: [
+               $inbound,
+               {
+                   listen: "127.0.0.1",
+                   port: 8099,
+                   protocol: "dokodemo-door",
+                   settings: { address: "127.0.0.1" },
+                   tag: "api"
+               }
+           ],
            outbounds: [
                { protocol: "freedom",   settings: {}, tag: "direct"  },
                { protocol: "blackhole", settings: {}, tag: "blocked" }
@@ -179,6 +202,7 @@ write_xray_config(){
            routing: {
                domainStrategy: "AsIs",
                rules: [
+                   { type: "field", inboundTag: ["api"], outboundTag: "api" },
                    { type: "field", ip: ["geoip:private"],      outboundTag: "blocked" },
                    { type: "field", protocol: ["bittorrent"],   outboundTag: "blocked" }
                ]

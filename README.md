@@ -603,3 +603,25 @@ Validação local (aarch64): com `seq 1` chegando antes do `seq 0`, o backend
 recebeu `seq 0` e depois `seq 1`; sem o reorder recebeu na ordem invertida.
 TLS 1.3 + ALPN `h2` e HTTP puro validados. No VPS `134.65.24.126` a porta
 `9443` foi testada com o app e o ping subiu.
+
+### PATCH16: usuários online do Xray/V2Ray via API (11/12/2026)
+
+Problema — a lista de online do menu mostrava SSH, mas a seção
+**Xray/VLESS** ficava sempre em zero, mesmo com clientes conectados.
+
+- `modules/online_users.sh` consulta a API local em `127.0.0.1:8099`
+  (`xray api statsgetallonlineusers`, `statsonline`, `statsonlineiplist`).
+- o `config.json` gerado por `modules/xray.sh` não tinha `api`, `stats`,
+  `policy` nem o inbound da API, então a consulta falhava com
+  `failed to dial 127.0.0.1:8099`.
+- `modules/xray.sh` agora gera:
+  - `api` com `HandlerService`, `LoggerService` e `StatsService`;
+  - `stats: {}` e `policy.levels["0"]` com `statsUserUplink`,
+    `statsUserDownlink` e `statsUserOnline`;
+  - inbound `dokodemo-door` em `127.0.0.1:8099`, tag `api`;
+  - regra de roteamento `inboundTag: ["api"] -> outboundTag: "api"`
+    **antes** de `geoip:private`, para o loopback não cair no bloqueio.
+- no VPS a correção também foi aplicada no `config.json` existente
+  (backup antes), preservando os 131 clientes VLESS, e o Xray foi
+  reiniciado. `xray -test`, a API e as funções `_xray_online_count` /
+  `_xray_online_list` foram validados com usuários reais online.
