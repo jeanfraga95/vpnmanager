@@ -13,12 +13,69 @@ LOG_FILE="/tmp/vpnmanager_install.log"
 # Trap de seguranca: se a instalacao falhar no meio, tenta religar
 # os servicos de proxy que estavam ativos antes de comecar.
 _PRESTARED_SVCS=""
+
+# Portas publicas/internas do VPNManager. Antes de tocar em qualquer unit
+# ou porta, descobrimos quem e o dono real do socket (via /proc/<pid>/exe).
+# Se a porta pertence a outro sistema (ex.: proto-server), nada e feito:
+# nem firewall, nem stop/restart, nem substituicao de unit, nem mask.
+_VPN_SAFE_UNITS="vpnproxy-unified:80 vpnproxy-unified-8080:8080 vpnproxy-xhttp-8443:8443 hcr-server:18082 sshd-bhttp:2223 vpnproxy-ws-8080:8080 vpnproxy-bhttp-80:80"
+_vpn_port_owner(){
+    local port="$1" line pid exe
+    line=$(ss -H -lntp 2>/dev/null | awk -v p=":${port}$" '$4 ~ p {print $NF; exit}')
+    [[ -z "$line" ]] && return 0
+    pid=$(printf '%s' "$line" | grep -oP 'pid=\K[0-9]+' | head -1)
+    if [[ -n "$pid" && -r "/proc/$pid/exe" ]]; then
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+        exe=${exe% \(deleted\)}
+        [[ -n "$exe" ]] && { basename "$exe"; return 0; }
+    fi
+    printf '%s' "$line" | sed -nE 's/.*\("([^"]+)".*/\1/p'
+}
+_vpn_port_is_ours(){
+    local port="$1" unit="$2" owner
+    owner=$(_vpn_port_owner "$port")
+    [[ -z "$owner" ]] && return 0
+    case "$owner:$unit" in
+        vpnproxy-unified:vpnproxy-unified|vpnproxy-unifie:vpnproxy-unified|vpnproxy-unified:vpnproxy-bhttp-80|vpnproxy-unifie:vpnproxy-bhttp-80|\
+        vpnproxy-unified:vpnproxy-unified-8080|vpnproxy-unifie:vpnproxy-unified-8080|vpnproxy-unified:vpnproxy-ws-8080|vpnproxy-unifie:vpnproxy-ws-8080|\
+        xhttpssh:vpnproxy-xhttp-8443|hcr-server:hcr-server|sshd:sshd-bhttp|\
+        xray:*) return 0 ;;
+    esac
+    return 1
+}
+_vpn_unit_port(){
+    local u="$1" pair
+    for pair in $_VPN_SAFE_UNITS; do
+        [[ "${pair%%:*}" == "$u" ]] && { echo "${pair##*:}"; return 0; }
+    done
+    echo ""
+}
+_vpn_unit_safe(){
+    local u="$1" port
+    port=$(_vpn_unit_port "$u")
+    [[ -z "$port" ]] && return 1
+    _vpn_port_is_ours "$port" "$u"
+}
+_vpn_owned_ports(){
+    local pair port
+    for pair in $_VPN_SAFE_UNITS; do
+        port="${pair##*:}"
+        [[ " $EXTRA_OWNED_PORTS " == *" $port "* ]] && continue
+        if _vpn_port_is_ours "$port" "${pair%%:*}"; then EXTRA_OWNED_PORTS="$EXTRA_OWNED_PORTS $port"; fi
+    done
+}
+_vpn_port_owned(){
+    local p="$1"
+    [[ " $EXTRA_OWNED_PORTS " == *" $p "* ]]
+}
+
 _save_running_proxies(){
     local f sn
     for f in /etc/systemd/system/vpnproxy-*.service; do
         [[ -f "$f" ]] || continue
         sn=$(basename "$f" .service)
-        systemctl is-active --quiet "$sn" 2>/dev/null && _PRESTARED_SVCS="$_PRESTARED_SVCS $sn"
+        systemctl is-active --quiet "$sn" 2>/dev/null || continue
+        _PRESTARED_SVCS="$_PRESTARED_SVCS $sn"
     done
 }
 _cleanup_on_error(){
@@ -227,6 +284,10 @@ step_copy_modules(){
             echo "  unit $u mascarada; mask preservado."
             continue
         fi
+        if ! _vpn_unit_safe "$u"; then
+            echo "  unit $u preservada; porta de outro sistema."
+            continue
+        fi
         rm -f "$dest"
         cp "$SCRIPT_DIR/systemd/$u" "$dest"
         chmod 644 "$dest"
@@ -302,11 +363,18 @@ step_proxy_bin(){
     # estão em uso pelos serviços — para evitar "Text file busy" ao
     # sobrescrever, paramos esses serviços antes e religamos depois,
     # já com o binário atualizado.
+    # Nao para servico que esteja servindo uma porta ocupada por terceiros.
+    # A troca atomica por 'mv' substitui o binario sem precisar parar nada.
     local was_active=()
     for svc in /etc/systemd/system/vpnproxy-*.service; do
         [[ -f "$svc" ]] || continue
         local sn; sn=$(basename "$svc" .service)
-        systemctl is-active --quiet "$sn" 2>/dev/null && was_active+=("$sn")
+        systemctl is-active --quiet "$sn" 2>/dev/null || continue
+        if ! _vpn_unit_safe "$sn"; then
+            echo "  ${Y}[preservado]${NC} ${sn} usa porta de outro sistema; nao foi parado."
+            continue
+        fi
+        was_active+=("$sn")
         systemctl stop "$sn" 2>/dev/null || true
     done
 
@@ -520,15 +588,22 @@ SVC
 # o binario unificado (vpnproxy-unified), habilitado no passo seguinte.
 # Aqui criamos somente sshd-bhttp(2223), HCR(18082) e XHTTP(8443).
 step_port80_stack(){
+    _vpn_owned_ports
     if [[ -f "$INSTALL_DIR/modules/port80_stack.sh" ]]; then
-        VPNMANAGER_SKIP_PUBLIC=1 bash "$INSTALL_DIR/modules/port80_stack.sh" >/dev/null 2>&1 || true
+        VPNMANAGER_SKIP_PUBLIC=1 \
+        VPNMANAGER_OWNED_PORTS="${EXTRA_OWNED_PORTS:-}" \
+        bash "$INSTALL_DIR/modules/port80_stack.sh" >/dev/null 2>&1 || true
     fi
-    # Remove apenas servicos avulsos antigos do proprios VPNManager.
+    # Remove apenas servicos avulsos antigos do proprios VPNManager, e
+    # somente se a porta que eles usam nao pertence a outro sistema.
+    local sn
     for sn in vpnproxy-bhttp-80 vpnproxy-ws-8080 vpnproxy-hcr-tcp \
               vpnproxy-hcr-quic vpnproxy-bhttp-18083 vpnproxy-port80 \
               hcr-dispatcher nginx; do
-        systemctl stop "$sn" >/dev/null 2>&1 || true
-        systemctl disable "$sn" >/dev/null 2>&1 || true
+        if _vpn_unit_safe "$sn"; then
+            systemctl stop "$sn" >/dev/null 2>&1 || true
+            systemctl disable "$sn" >/dev/null 2>&1 || true
+        fi
     done
     return 0
 }
@@ -542,8 +617,10 @@ step_vpn_ports(){
         echo "ERRO: modulo enable_vpn_ports.sh ausente."
         return 1
     }
+    _vpn_owned_ports
     timeout 15 systemctl daemon-reload >/dev/null 2>&1 || true
-    bash "$INSTALL_DIR/modules/enable_vpn_ports.sh"
+    VPNMANAGER_OWNED_PORTS="${EXTRA_OWNED_PORTS:-}" \
+        bash "$INSTALL_DIR/modules/enable_vpn_ports.sh"
 }
 
 # ── Passo 14: verificacao final da instalacao ───────────────

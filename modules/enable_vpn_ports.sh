@@ -66,9 +66,28 @@ _port_owner(){
     printf '%s' "$line" | sed -nE 's/.*\("([^"]+)".*/\1/p'
 }
 
+# Portas preservadas por outro sistema nunca recebem regra de firewall nova.
+_vpn_our_owner(){
+    case "$1" in
+        vpnproxy-unified|vpnproxy-unifie|xhttpssh|hcr-server|sshd|xray|"") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+_vpn_port_owned(){
+    local p="$1" own
+    [[ " ${VPNMANAGER_OWNED_PORTS:-} " == *" $p "* ]] && return 0
+    own=$(_port_owner "$p")
+    _vpn_our_owner "$own" || return 0
+    return 1
+}
+
 # Libera a porta em UFW, firewalld e iptables. Nunca remove regras alheias.
 _fw_allow(){
     local port="$1"
+    if _vpn_port_owned "$port"; then
+        warn "Porta ${port} pertence a outro sistema; firewall preservado."
+        return 0
+    fi
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         if ! ufw status 2>/dev/null | grep -Eq "^${port}/tcp[[:space:]]+(ALLOW|LIMIT)"; then
             ufw allow "${port}/tcp" >/dev/null 2>&1 || true
@@ -96,6 +115,10 @@ _fw_allow(){
 _ensure_unified(){
     local port="$1" unit="$2"
     local dest="/etc/systemd/system/${unit}.service"
+    if _vpn_port_owned "$port"; then
+        warn "Porta ${port} pertence a outro sistema; ${unit} nao foi habilitado."
+        return 0
+    fi
     if [[ -L "$dest" && "$(readlink -f "$dest" 2>/dev/null)" == "/dev/null" ]]; then
         warn "Unit ${unit}.service mascarada; porta ${port} preservada (mask mantido)."
         return 0
@@ -118,6 +141,10 @@ _ensure_unified(){
 # Configura o Xray na 443 apenas quando a porta nao pertence a outro sistema.
 _ensure_xray_443(){
     local port=443 owner host uuid
+    if _vpn_port_owned "$port"; then
+        warn "Porta ${port} pertence a outro sistema; Xray nao foi alterado."
+        return 0
+    fi
     owner=$(_port_owner "$port")
 
     if [[ -n "$owner" && "$owner" != "xray" ]]; then
