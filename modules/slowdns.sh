@@ -3,11 +3,11 @@
 # slowdns.sh - SlowDNS (dnstt) para tunelamento via DNS
 #
 # Fluxo: App (porta 53 UDP) → dnstt-server (5300) → sshd/VPN
-# Compatível com HTTP Custom 8.1.22+ (modo "public dnstt").
-# - Usa dnstt oficial (bamsoftware) por padrão (v1.20220208.0)
-# - Aplica patch de compatibilidade de handshake (clientes HC)
+# Novas instalações/atualizações usam o pacote HC multi-tipo.
+# AMD64 nativo; ARM64 via QEMU. Mantém chaves e domínio existentes.
 #============================================================
 source "$INSTALL_DIR/modules/common.sh"
+source "$INSTALL_DIR/modules/slowdns_hc.sh"
 
 SDNS_DIR="/etc/slowdns"
 SDNS_SERVICE="/etc/systemd/system/slowdns.service"
@@ -29,6 +29,7 @@ slowdns_is_active(){
 }
 
 _sdns_load_conf(){
+    SDNS_BACKEND="dnstt"
     [[ -f "$SDNS_CONF" ]] && source "$SDNS_CONF" 2>/dev/null
 }
 
@@ -249,15 +250,17 @@ _remove_iptables(){
 
 _write_slowdns_service(){
     local ns_domain="$1" internal_port="$2" upstream_addr="$3"
+    local extra_args=""
+    [[ "${SDNS_BACKEND:-dnstt}" != hc ]] || extra_args="-record-type auto"
     cat > "$SDNS_SERVICE" << SVC
 [Unit]
-Description=SlowDNS (dnstt) Server
+Description=SlowDNS (${SDNS_BACKEND:-dnstt}) Server
 After=network.target
 
 [Service]
 User=root
 ExecStartPre=/bin/bash -c 'iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-port ${internal_port} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-port ${internal_port}'
-ExecStart=$DNSTT_BIN \
+ExecStart=$DNSTT_BIN $extra_args \
     -udp :${internal_port} \
     -privkey-file ${SDNS_DIR}/server.key \
     ${ns_domain} ${upstream_addr}
@@ -267,6 +270,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 SVC
+    [[ $? -eq 0 ]] || return 1
     systemctl daemon-reload
 }
 
@@ -284,35 +288,23 @@ slowdns_install(){
     echo -e "   ${C_GREEN}ns1.seudominio.com${C_NC} → A record → IP desta VPS"
     echo -e "   ${C_GREEN}tunnel.seudominio.com${C_NC} → NS → ns1.seudominio.com"
     echo
-    read -p " Domínio NS para o túnel (ex: tunnel.seudominio.com): " ns_domain
+    _sdns_load_conf
+    local ns_domain
+    read -p " Domínio NS para o túnel [${SDNS_NS_DOMAIN:-tunnel.seudominio.com}]: " ns_domain
+    ns_domain="${ns_domain:-${SDNS_NS_DOMAIN:-}}"
     [[ -z "$ns_domain" ]] && { fail "Domínio não pode ser vazio."; pause; return; }
 
     # porta interna fixa em 5300 (UDP 53 → 5300)
-    local internal_port=5300
+    local internal_port="${SDNS_INT_PORT:-5300}"
 
     # destino final fixo: SSH local (porta 22 ou configurada no sshd)
     local sshd_port
     sshd_port=$(grep -E "^Port " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -1)
     sshd_port="${sshd_port:-22}"
-    local upstream_addr="127.0.0.1:${sshd_port}"
+    local upstream_addr="${SDNS_UPSTREAM:-127.0.0.1:${sshd_port}}"
 
-    _install_dnstt || { pause; return; }
-    _generate_keys || { pause; return; }
-    _write_slowdns_service "$ns_domain" "$internal_port" "$upstream_addr"
+    _sdns_hc_apply "$ns_domain" "$internal_port" "$upstream_addr" || { pause; return 1; }
     _setup_iptables "$internal_port"
-
-    systemctl enable slowdns 2>/dev/null
-    systemctl restart slowdns
-    sleep 2
-
-    # salva configuração
-    mkdir -p "$SDNS_DIR"
-    cat > "$SDNS_CONF" << CONF
-SDNS_NS_DOMAIN="$ns_domain"
-SDNS_INT_PORT="$internal_port"
-SDNS_UPSTREAM="$upstream_addr"
-DNSTT_VERSION="${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}"
-CONF
 
     if systemctl is-active --quiet slowdns; then
         ok "SlowDNS ativo na porta $internal_port (UDP 53 → $internal_port)."
@@ -326,11 +318,11 @@ CONF
 
     echo
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
-    echo -e "${C_WHITE} CONFIGURAÇÃO DO APP (HTTP Custom 8.1.22+ / SlowDNS)${C_NC}"
+    echo -e "${C_WHITE} CONFIGURAÇÃO DO APP (HTTP Custom / SlowDNS HC)${C_NC}"
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     echo " Domínio NS  : $ns_domain"
     echo " Porta DNS   : 53 (UDP)"
-    echo " Tipo        : DNSTT / TXT (public dnstt)"
+    echo " Tipo        : Automatic (TXT, NULL, ST, FT, RX, VX)"
     echo -e " Chave pública (Public Key):"
     echo
     if [[ -f "$SDNS_DIR/server.pub" ]]; then
@@ -339,8 +331,8 @@ CONF
         echo -e "  ${C_YELLOW}(arquivo não encontrado: $SDNS_DIR/server.pub)${C_NC}"
     fi
     echo
-    echo " No HTTP Custom 8.1.22+: SlowDNS -> Tipo DNSTT (ou TXT), cole o NS e a chave."
-    echo " O modo 'Automatic' exige servidor multi-tipo da ePro; este usa dnstt clássico."
+    echo " No HTTP Custom atualizado: SlowDNS -> Automatic, cole o NS e a chave."
+    echo " Pacote HC-only: se usa build 934, atualize o aplicativo."
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     pause
 }
@@ -354,7 +346,8 @@ slowdns_show_key(){
     _sdns_load_conf
     echo " Domínio NS : ${SDNS_NS_DOMAIN:-(não configurado)}"
     echo " Porta      : ${SDNS_INT_PORT:-5300}"
-    echo " Versão     : ${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}"
+    echo " Backend    : ${SDNS_BACKEND:-dnstt}"
+    [[ "${SDNS_BACKEND:-dnstt}" != hc ]] || echo " Tipo       : Automatic (TXT, NULL, ST, FT, RX, VX)"
     echo
     if [[ -f "$SDNS_DIR/server.pub" ]]; then
         echo -e " ${C_WHITE}Chave pública (cole no app):${C_NC}"
@@ -371,20 +364,15 @@ slowdns_show_key(){
 
 slowdns_rebuild(){
     clear
-    echo -e "${C_CYAN}== Atualizar dnstt-server (mantém chaves/config) ==${C_NC}"
+    echo -e "${C_CYAN}== Atualizar SlowDNS HC (mantém chaves/config) ==${C_NC}"
     echo
-    echo " Isso recompila o dnstt para a versão compatível com HTTP Custom novo."
+    echo " Instala o pacote HC multi-tipo. Use o HTTP Custom atualizado."
     echo " As chaves e o domínio NS serão mantidos."
     echo
     read -p " Continuar? [s/N]: " conf
     [[ "$conf" =~ ^[sS]$ ]] || return
-    local go_bin
-    go_bin=$(_sdns_install_go) || { pause; return; }
-    # força rebuild
-    rm -f "$DNSTT_BIN"
-    _build_dnstt "$go_bin" || { pause; return; }
-    systemctl restart slowdns 2>/dev/null || true
-    ok "dnstt atualizado."
+    _sdns_load_conf
+    _sdns_hc_apply "${SDNS_NS_DOMAIN:-}" "${SDNS_INT_PORT:-5300}" "${SDNS_UPSTREAM:-127.0.0.1:22}" || { pause; return 1; }
     pause
 }
 
@@ -426,12 +414,13 @@ slowdns_menu(){
             echo -e " Domínio : ${C_GREEN}${SDNS_NS_DOMAIN:-(não configurado)}${C_NC}"
             echo -e " Porta   : ${C_GREEN}${SDNS_INT_PORT:-5300}${C_NC} (UDP 53 → ${SDNS_INT_PORT:-5300})"
             echo -e " Destino : ${C_GREEN}${SDNS_UPSTREAM:-127.0.0.1:22}${C_NC}"
-            echo -e " Versão  : ${C_GREEN}${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}${C_NC}"
+            echo -e " Backend : ${C_GREEN}${SDNS_BACKEND:-dnstt}${C_NC}"
+            [[ "${SDNS_BACKEND:-dnstt}" != hc ]] || echo " Tipos   : Automatic (TXT, NULL, ST, FT, RX, VX)"
             echo
             echo "  1) Ver chave pública (Public Key)"
             echo "  2) Reiniciar SlowDNS"
             echo "  3) Reconfigurar"
-            echo "  4) Atualizar dnstt (compat HTTP Custom 8.1.22+)"
+            echo "  4) Atualizar para SlowDNS HC (mantém chaves)"
             echo "  5) Desinstalar"
             echo "  0) Voltar"
         else
@@ -447,7 +436,7 @@ slowdns_menu(){
             case $op in
                 1) slowdns_show_key ;;
                 2) systemctl restart slowdns && ok "Reiniciado." || fail "Erro."; sleep 2 ;;
-                3) slowdns_uninstall; slowdns_install ;;
+                3) slowdns_install ;;
                 4) slowdns_rebuild ;;
                 5) slowdns_uninstall ;;
                 0) break ;;

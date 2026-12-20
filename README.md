@@ -21,6 +21,28 @@ existente para atualizar. Para testar outra branch:
 VPNMANAGER_BRANCH=nome-da-branch bash /root/install.sh
 ```
 
+## SlowDNS HC multi-tipo
+
+O menu SlowDNS usa o pacote HC-only fornecido em 20/12/2026. Em instalações
+existentes, selecione **4) Atualizar para SlowDNS HC (mantém chaves)**.
+O domínio, destino SSH e par de chaves são preservados. Novas instalações e
+reconfigurações também usam esse backend. No HTTP Custom atualizado, selecione
+**Automatic** ou TXT, NULL, ST, FT, RX ou VX. Segundo o fornecedor, usuários da
+build 934 precisam atualizar o app; não há garantia de compatibilidade com
+clientes dnstt genéricos.
+
+O executável incluído é Linux AMD64: execução nativa em x86_64 e emulação
+com `qemu-user-static` em ARM64, com custo adicional de CPU. O módulo valida
+SHA-256 e testa a inicialização antes da troca. Backups ficam em
+`/root/vpnmanager_backups/slowdns-hc.*`; falhas na ativação restauram a instalação
+anterior. O serviço mantém UDP 53 → 5300 e reaplica a regra NAT ao iniciar.
+
+Origem: https://tmpfiles.org/wxAehMfNPJe3/slowdns-linux-amd64.tar.gz
+(link temporário; o binário está incluído em `modules/slowdns-hc-amd64`).
+SHA-256 do executável:
+`4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7`.
+Documentação original: `docs/slowdns-hc-upstream.md`.
+
 ## Instalação rápida (pacote tar)
 
 tar xzf vpnmanager-lite_tar.gz <br>

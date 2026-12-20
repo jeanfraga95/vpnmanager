@@ -109,7 +109,7 @@ CUR_STEP=0
 # e executado fora do diretorio do repo (ex.: /root), a copia falhava
 # silenciosamente e o menu nao abria apos a "instalacao".
 REQUIRED_MODULES=(
-    common.sh ssh_users.sh xray.sh v2ray.sh online_users.sh slowdns.sh
+    common.sh ssh_users.sh xray.sh v2ray.sh online_users.sh slowdns.sh slowdns_hc.sh slowdns-hc-amd64
     badvpn.sh telegram_bot.sh system_info.sh proxy.sh bhttp.sh
     port80_stack.sh enable_vpn_ports.sh limiter.sh banner.sh outras_opcoes.sh linguagem.sh
     swap.sh healthcheck.sh sshd_auth_guard.sh theme.sh ram_clean.sh
