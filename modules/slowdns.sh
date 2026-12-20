@@ -3,23 +3,25 @@
 # slowdns.sh - SlowDNS (dnstt) para tunelamento via DNS
 #
 # Fluxo: App (porta 53 UDP) → dnstt-server (5300) → sshd/VPN
-# O script redireciona UDP 53 → 5300 via iptables/nftables.
-# O usuário informa o domínio NS (ex: ns.exemplo.com) e o
-# script gera o par de chaves e mostra a chave pública para
-# configurar no app.
+# Compatível com HTTP Custom 8.1.22+ (modo "public dnstt").
+# - Usa dnstt oficial (bamsoftware) por padrão (v1.20220208.0)
+# - Aplica patch de compatibilidade de handshake (clientes HC)
 #============================================================
 source "$INSTALL_DIR/modules/common.sh"
 
 SDNS_DIR="/etc/slowdns"
-SDNS_BIN_URL="https://github.com/n0nag0n/dnstt/releases/latest/download"
 SDNS_SERVICE="/etc/systemd/system/slowdns.service"
 SDNS_CONF="$SDNS_DIR/slowdns.conf"
+SDNS_LOG="/var/log/slowdns.log"
+DNSTT_BIN="/usr/local/bin/dnstt-server"
+DNSTT_GIT="https://www.bamsoftware.com/git/dnstt.git"
+DNSTT_VERSION_DEFAULT="v1.20220208.0"   # versão comprovada com HTTP Custom
+DNSTT_VERSION="${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}"
 
 # ── Helpers ──────────────────────────────────────────────────
 
 slowdns_is_installed(){
-    [[ -f /usr/local/bin/dnstt-server ]] && \
-    [[ -f /etc/systemd/system/slowdns.service ]]
+    [[ -x "$DNSTT_BIN" ]] && [[ -f "$SDNS_SERVICE" ]]
 }
 
 slowdns_is_active(){
@@ -30,120 +32,155 @@ _sdns_load_conf(){
     [[ -f "$SDNS_CONF" ]] && source "$SDNS_CONF" 2>/dev/null
 }
 
+_sdns_go_bin(){
+    local go_bin=""
+    if command -v go &>/dev/null; then
+        local cur_minor; cur_minor=$(go version 2>/dev/null | grep -oP 'go1\.\K[0-9]+')
+        [[ "${cur_minor:-0}" -ge 21 ]] && go_bin=$(command -v go)
+    fi
+    if [[ -z "$go_bin" && -x /usr/local/go/bin/go ]]; then
+        local cur_minor; cur_minor=$(/usr/local/go/bin/go version 2>/dev/null | grep -oP 'go1\.\K[0-9]+')
+        [[ "${cur_minor:-0}" -ge 21 ]] && go_bin="/usr/local/go/bin/go"
+    fi
+    echo "$go_bin"
+}
+
+_sdns_install_go(){
+    local go_bin; go_bin=$(_sdns_go_bin)
+    [[ -n "$go_bin" ]] && { echo "$go_bin"; return 0; }
+
+    msg "Instalando Go atualizado (1.21+) para compilar dnstt..."
+    local go_latest="1.22.4"
+    local go_arch
+    case "$(uname -m)" in
+        x86_64)  go_arch="amd64" ;;
+        aarch64) go_arch="arm64" ;;
+        armv7l)  go_arch="armv6l" ;;
+        *)       go_arch="amd64" ;;
+    esac
+    local go_url="https://go.dev/dl/go${go_latest}.linux-${go_arch}.tar.gz"
+    rm -rf /usr/local/go
+    curl -fsSL --max-time 180 "$go_url" -o /tmp/go_install.tar.gz 2>/tmp/go_dl.log || {
+        fail "Falha ao baixar Go. Verifique a conexão."; cat /tmp/go_dl.log; return 1; }
+    tar -C /usr/local -xzf /tmp/go_install.tar.gz 2>/dev/null || {
+        fail "Falha ao extrair Go."; return 1; }
+    rm -f /tmp/go_install.tar.gz
+    echo "/usr/local/go/bin/go"
+}
+
+# Patch de compatibilidade: HTTP Custom/novos clientes podem enviar payload
+# no handshake Noise; dnstt >= 1.20260501 rejeita por padrão. Remover a
+# rejeição mantém compatibilidade sem quebrar clientes antigos.
+_patch_dnstt_compat(){
+    local src="$1"
+    python3 - "$src" <<'PY2' 2>/dev/null || return 0
+import sys, pathlib
+src = pathlib.Path(sys.argv[1])
+main = src / 'dnstt-server' / 'main.go'
+if not main.exists():
+    sys.exit(0)
+t = main.read_text(errors='ignore')
+old = """\t\t// Reject clients that send a handshake payload (which is a protocol
+\t\t// violation; see section 5.1 of the Noise spec, and the \"n\" token
+\t\t// in the Noise pattern). libudns incorrectly sends such a payload
+\t\t// (\"\\x00\\x00\\x00\\x00\"); https://bugs.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/40572#note_2934709
+\t\tif len(payload) != 0 {
+\t\t\treturn 0, fmt.Errorf("unexpected client payload")
+\t\t}"""
+if old in t:
+    main.write_text(t.replace(old, """\t\t// Compatibilidade: alguns clientes SlowDNS (incl. HTTP Custom)
+\t\t// enviam payload no handshake. Aceitar para não quebrar conexão.
+\t\t_ = payload"""))
+    print('compat-ok')
+else:
+    print('compat-skip')
+PY2
+}
+
+_build_dnstt(){
+    local go_bin="$1"
+    local src="/tmp/dnstt-src-build"
+    rm -rf "$src"
+    mkdir -p "$src"
+
+    msg "Baixando código fonte do dnstt (${DNSTT_VERSION})..."
+    if command -v git &>/dev/null; then
+        local branch_args=()
+        [[ "$DNSTT_VERSION" != "latest" && -n "$DNSTT_VERSION" ]] && branch_args=(--branch "$DNSTT_VERSION")
+        if git clone -q --depth 1 "${branch_args[@]}" "$DNSTT_GIT" "$src/dnstt" 2>/tmp/dnstt_dl.log; then
+            ok "Fonte oficial dnstt baixada."
+        else
+            rm -rf "$src/dnstt"
+        fi
+    fi
+
+    if [[ ! -d "$src/dnstt/dnstt-server" ]]; then
+        # fallback: tarball do repositório dnstt-xyz (compatível)
+        msg "Fallback: baixando tarball dnstt-xyz..."
+        local tarball="$src/dnstt.tar.gz"
+        curl -fsSL --max-time 90 "https://github.com/dnstt-xyz/dnstt_xyz_app/archive/refs/heads/main.tar.gz" -o "$tarball" 2>/tmp/dnstt_dl.log || {
+            fail "Falha ao baixar código fonte do dnstt."; cat /tmp/dnstt_dl.log; rm -rf "$src"; return 1; }
+        tar -xzf "$tarball" -C "$src" --strip-components=1 "dnstt_xyz_app-main/go_src" 2>/tmp/dnstt_extract.log || {
+            fail "Falha ao extrair fonte dnstt."; cat /tmp/dnstt_extract.log; rm -rf "$src"; return 1; }
+        local go_src="$src/go_src"
+        [[ -d "$go_src/dnstt-server" ]] || { fail "Fonte dnstt inválida."; rm -rf "$src"; return 1; }
+        mkdir -p "$src/dnstt"
+        cp -a "$go_src"/* "$src/dnstt/" 2>/dev/null || cp -a "$go_src"/. "$src/dnstt/"
+    fi
+
+    local dsrc="$src/dnstt"
+    [[ -d "$dsrc/dnstt-server" ]] || { fail "Fonte dnstt não encontrada."; rm -rf "$src"; return 1; }
+
+    local compat
+    compat=$(_patch_dnstt_compat "$dsrc" 2>/dev/null || true)
+    [[ "$compat" == *compat-ok* ]] && ok "Patch de compatibilidade HTTP Custom aplicado." || true
+
+    msg "Compilando dnstt-server (pode levar 1-2 minutos)..."
+    (
+        cd "$dsrc"
+        export GOPATH=/tmp/dnstt_gopath
+        export PATH="$PATH:/usr/local/go/bin"
+        "$go_bin" build -trimpath -ldflags "-s -w" -o "$DNSTT_BIN" ./dnstt-server/
+    ) > /tmp/dnstt_build.log 2>&1
+    local rc=$?
+    rm -rf /tmp/dnstt_gopath "$src"
+    if [[ $rc -ne 0 || ! -x "$DNSTT_BIN" ]]; then
+        fail "Falha ao compilar dnstt-server. Detalhes:"
+        tail -20 /tmp/dnstt_build.log
+        return 1
+    fi
+    chmod +x "$DNSTT_BIN"
+    ok "dnstt-server instalado (${DNSTT_VERSION})."
+    return 0
+}
+
 # ── Instalação do binário dnstt ───────────────────────────────
 
 _install_dnstt(){
-    if [[ -f /usr/local/bin/dnstt-server ]]; then
+    if [[ -x "$DNSTT_BIN" ]]; then
         ok "dnstt-server já instalado."
         return 0
     fi
 
-    msg "Instalando dnstt-server..."
-
-    # Tenta via apt (Ubuntu/Debian)
+    msg "Instalando dnstt-server (compatível com HTTP Custom 8.1.22+ / public dnstt)..."
     apt-get update -qq 2>/dev/null
-    if apt-get install -y dnstt > /tmp/dnstt_apt.log 2>&1; then
-        # o apt pode instalar em path diferente
+
+    # 1) pacote do sistema (se existir) — rápido
+    if apt-get install -y dnstt >/tmp/dnstt_apt.log 2>&1; then
         local bin_path
-        bin_path=$(command -v dnstt-server 2>/dev/null             || find /usr -name "dnstt-server" 2>/dev/null | head -1)
+        bin_path=$(command -v dnstt-server 2>/dev/null || find /usr -name "dnstt-server" -type f 2>/dev/null | head -1)
         if [[ -n "$bin_path" ]]; then
-            [[ "$bin_path" != "/usr/local/bin/dnstt-server" ]] &&                 ln -sf "$bin_path" /usr/local/bin/dnstt-server
+            [[ "$bin_path" != "$DNSTT_BIN" ]] && cp -f "$bin_path" "$DNSTT_BIN"
+            chmod +x "$DNSTT_BIN" 2>/dev/null || true
             ok "dnstt-server instalado via apt."
             return 0
         fi
     fi
 
-
-    # Compila dnstt-server a partir do tarball do repositório oficial
-    # Fonte: https://github.com/dnstt-xyz/dnstt_xyz_app (go_src/dnstt-server)
-
-    # ── Garante Go >= 1.21 (apt instala versão antiga no Ubuntu) ──────
-    local GO_BIN="/usr/local/go/bin/go"
-    local go_ok=0
-
-    # verifica se já tem versão adequada
-    if command -v go &>/dev/null; then
-        local cur_minor; cur_minor=$(go version 2>/dev/null | grep -oP 'go1\.\K[0-9]+')
-        [[ "${cur_minor:-0}" -ge 21 ]] && go_ok=1 && GO_BIN=$(command -v go)
-    fi
-    if [[ -f /usr/local/go/bin/go ]]; then
-        local cur_minor; cur_minor=$(/usr/local/go/bin/go version 2>/dev/null | grep -oP 'go1\.\K[0-9]+')
-        [[ "${cur_minor:-0}" -ge 21 ]] && go_ok=1 && GO_BIN="/usr/local/go/bin/go"
-    fi
-
-    if [[ $go_ok -eq 0 ]]; then
-        msg "Instalando Go atualizado (1.21+) via tarball oficial..."
-        local go_latest="1.22.4"
-        local go_arch
-        case "$(uname -m)" in
-            x86_64)  go_arch="amd64" ;;
-            aarch64) go_arch="arm64" ;;
-            armv7l)  go_arch="armv6l" ;;
-            *)       go_arch="amd64" ;;
-        esac
-        local go_url="https://go.dev/dl/go${go_latest}.linux-${go_arch}.tar.gz"
-        msg "Baixando Go ${go_latest} (${go_arch})..."
-        rm -rf /usr/local/go
-        curl -fsSL --max-time 120 "$go_url" -o /tmp/go_install.tar.gz 2>/tmp/go_dl.log || {
-            fail "Falha ao baixar Go. Verifique a conexão."
-            cat /tmp/go_dl.log
-            return 1
-        }
-        tar -C /usr/local -xzf /tmp/go_install.tar.gz 2>/dev/null || {
-            fail "Falha ao extrair Go."
-            return 1
-        }
-        rm -f /tmp/go_install.tar.gz
-        GO_BIN="/usr/local/go/bin/go"
-        ok "Go instalado: $($GO_BIN version 2>/dev/null | awk '{print $3}')"
-    else
-        ok "Go adequado: $($GO_BIN version 2>/dev/null | awk '{print $3}')"
-    fi
-
-    export PATH=$PATH:/usr/local/go/bin
-
-    local tmpdir; tmpdir=$(mktemp -d)
-    local tarball="$tmpdir/dnstt.tar.gz"
-
-    msg "Baixando código fonte do dnstt-server..."
-    if ! curl -fsSL --max-time 60         "https://github.com/dnstt-xyz/dnstt_xyz_app/archive/refs/heads/main.tar.gz"         -o "$tarball" 2>/tmp/dnstt_dl.log; then
-        fail "Falha ao baixar o tarball."
-        cat /tmp/dnstt_dl.log
-        rm -rf "$tmpdir"; return 1
-    fi
-
-    msg "Extraindo código fonte..."
-    tar -xzf "$tarball" -C "$tmpdir"         --strip-components=1         "dnstt_xyz_app-main/go_src" 2>/tmp/dnstt_extract.log || {
-        fail "Falha ao extrair. Detalhes:"
-        cat /tmp/dnstt_extract.log
-        rm -rf "$tmpdir"; return 1
-    }
-
-    local go_src="$tmpdir/go_src"
-    [[ -d "$go_src/dnstt-server" ]] || {
-        fail "Diretório dnstt-server não encontrado no tarball."
-        rm -rf "$tmpdir"; return 1
-    }
-
-    msg "Compilando dnstt-server (pode levar 1-2 minutos)..."
-    (
-        cd "$go_src"
-        GOPATH=/tmp/dnstt_gopath         "$GO_BIN" build -o /usr/local/bin/dnstt-server ./dnstt-server/
-    ) > /tmp/dnstt_build.log 2>&1
-
-    rm -rf "$tmpdir" /tmp/dnstt_gopath
-
-    rm -rf "$tmpdir"
-
-    if [[ -f /usr/local/bin/dnstt-server ]]; then
-        chmod +x /usr/local/bin/dnstt-server
-        ok "dnstt-server compilado e instalado com sucesso."
-        return 0
-    fi
-
-    fail "Falha ao compilar dnstt-server. Detalhes:"
-    tail -15 /tmp/dnstt_build.log
-    return 1
+    # 2) build oficial (recomendado para HTTP Custom novo)
+    local go_bin
+    go_bin=$(_sdns_install_go) || return 1
+    _build_dnstt "$go_bin"
 }
 
 # ── Geração de chaves ─────────────────────────────────────────
@@ -155,7 +192,7 @@ _generate_keys(){
         return 0
     fi
     msg "Gerando par de chaves dnstt..."
-    dnstt-server -gen-key \
+    "$DNSTT_BIN" -gen-key \
         -privkey-file "$SDNS_DIR/server.key" \
         -pubkey-file  "$SDNS_DIR/server.pub" \
         > /tmp/dnstt_keygen.log 2>&1 || {
@@ -213,9 +250,9 @@ After=network.target
 
 [Service]
 User=root
-ExecStart=/usr/local/bin/dnstt-server \\
-    -udp :${internal_port} \\
-    -privkey-file ${SDNS_DIR}/server.key \\
+ExecStart=$DNSTT_BIN \
+    -udp :${internal_port} \
+    -privkey-file ${SDNS_DIR}/server.key \
     ${ns_domain} ${upstream_addr}
 Restart=always
 RestartSec=5
@@ -267,6 +304,7 @@ slowdns_install(){
 SDNS_NS_DOMAIN="$ns_domain"
 SDNS_INT_PORT="$internal_port"
 SDNS_UPSTREAM="$upstream_addr"
+DNSTT_VERSION="${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}"
 CONF
 
     if systemctl is-active --quiet slowdns; then
@@ -281,10 +319,11 @@ CONF
 
     echo
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
-    echo -e "${C_WHITE} CONFIGURAÇÃO DO APP (SlowDNS / HTTP Custom)${C_NC}"
+    echo -e "${C_WHITE} CONFIGURAÇÃO DO APP (HTTP Custom 8.1.22+ / SlowDNS)${C_NC}"
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     echo " Domínio NS  : $ns_domain"
     echo " Porta DNS   : 53 (UDP)"
+    echo " Tipo        : TXT (public dnstt)"
     echo -e " Chave pública (Public Key):"
     echo
     if [[ -f "$SDNS_DIR/server.pub" ]]; then
@@ -293,7 +332,8 @@ CONF
         echo -e "  ${C_YELLOW}(arquivo não encontrado: $SDNS_DIR/server.pub)${C_NC}"
     fi
     echo
-    echo " Cole a chave pública no campo 'Server Public Key' do app."
+    echo " No HTTP Custom 8.1.22+: SlowDNS -> Tipo TXT, cole o NS e a chave."
+    echo " (Se usar modo 'Automatic', prefira também um servidor compatível.)"
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     pause
 }
@@ -307,6 +347,7 @@ slowdns_show_key(){
     _sdns_load_conf
     echo " Domínio NS : ${SDNS_NS_DOMAIN:-(não configurado)}"
     echo " Porta      : ${SDNS_INT_PORT:-5300}"
+    echo " Versão     : ${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}"
     echo
     if [[ -f "$SDNS_DIR/server.pub" ]]; then
         echo -e " ${C_WHITE}Chave pública (cole no app):${C_NC}"
@@ -316,6 +357,27 @@ slowdns_show_key(){
         echo -e " ${C_YELLOW}Chave não encontrada. Configure o SlowDNS primeiro.${C_NC}"
     fi
     echo
+    pause
+}
+
+# ── Recompilar / atualizar binário (mantém chaves) ───────────
+
+slowdns_rebuild(){
+    clear
+    echo -e "${C_CYAN}== Atualizar dnstt-server (mantém chaves/config) ==${C_NC}"
+    echo
+    echo " Isso recompila o dnstt para a versão compatível com HTTP Custom novo."
+    echo " As chaves e o domínio NS serão mantidos."
+    echo
+    read -p " Continuar? [s/N]: " conf
+    [[ "$conf" =~ ^[sS]$ ]] || return
+    local go_bin
+    go_bin=$(_sdns_install_go) || { pause; return; }
+    # força rebuild
+    rm -f "$DNSTT_BIN"
+    _build_dnstt "$go_bin" || { pause; return; }
+    systemctl restart slowdns 2>/dev/null || true
+    ok "dnstt atualizado."
     pause
 }
 
@@ -329,7 +391,7 @@ slowdns_uninstall(){
     _sdns_load_conf
     systemctl disable --now slowdns 2>/dev/null
     rm -f "$SDNS_SERVICE"
-    rm -f /usr/local/bin/dnstt-server
+    rm -f "$DNSTT_BIN"
     rm -rf "$SDNS_DIR"
     _remove_iptables "${SDNS_INT_PORT:-5300}"
     systemctl daemon-reload
@@ -357,11 +419,13 @@ slowdns_menu(){
             echo -e " Domínio : ${C_GREEN}${SDNS_NS_DOMAIN:-(não configurado)}${C_NC}"
             echo -e " Porta   : ${C_GREEN}${SDNS_INT_PORT:-5300}${C_NC} (UDP 53 → ${SDNS_INT_PORT:-5300})"
             echo -e " Destino : ${C_GREEN}${SDNS_UPSTREAM:-127.0.0.1:22}${C_NC}"
+            echo -e " Versão  : ${C_GREEN}${DNSTT_VERSION:-$DNSTT_VERSION_DEFAULT}${C_NC}"
             echo
             echo "  1) Ver chave pública (Public Key)"
             echo "  2) Reiniciar SlowDNS"
             echo "  3) Reconfigurar"
-            echo "  4) Desinstalar"
+            echo "  4) Atualizar dnstt (compat HTTP Custom 8.1.22+)"
+            echo "  5) Desinstalar"
             echo "  0) Voltar"
         else
             echo -e " ${C_YELLOW}SlowDNS não configurado.${C_NC}"
@@ -377,7 +441,8 @@ slowdns_menu(){
                 1) slowdns_show_key ;;
                 2) systemctl restart slowdns && ok "Reiniciado." || fail "Erro."; sleep 2 ;;
                 3) slowdns_uninstall; slowdns_install ;;
-                4) slowdns_uninstall ;;
+                4) slowdns_rebuild ;;
+                5) slowdns_uninstall ;;
                 0) break ;;
                 *) fail "Opção inválida."; sleep 1 ;;
             esac
