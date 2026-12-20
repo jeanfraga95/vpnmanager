@@ -221,6 +221,12 @@ _setup_iptables(){
         ok "Regra iptables já existe."
     fi
 
+    # se UFW estiver ativo, libera UDP/53 publicamente
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow 53/udp >/dev/null 2>&1 || true
+        ok "UFW: UDP 53 liberado"
+    fi
+
     # persiste com iptables-persistent se disponível
     if command -v netfilter-persistent &>/dev/null; then
         netfilter-persistent save >/dev/null 2>&1
@@ -250,6 +256,7 @@ After=network.target
 
 [Service]
 User=root
+ExecStartPre=/bin/bash -c 'iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-port ${internal_port} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-port ${internal_port}'
 ExecStart=$DNSTT_BIN \
     -udp :${internal_port} \
     -privkey-file ${SDNS_DIR}/server.key \
