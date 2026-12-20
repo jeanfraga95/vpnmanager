@@ -330,7 +330,7 @@ CONF
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     echo " Domínio NS  : $ns_domain"
     echo " Porta DNS   : 53 (UDP)"
-    echo " Tipo        : TXT (public dnstt)"
+    echo " Tipo        : DNSTT / TXT (public dnstt)"
     echo -e " Chave pública (Public Key):"
     echo
     if [[ -f "$SDNS_DIR/server.pub" ]]; then
@@ -339,8 +339,8 @@ CONF
         echo -e "  ${C_YELLOW}(arquivo não encontrado: $SDNS_DIR/server.pub)${C_NC}"
     fi
     echo
-    echo " No HTTP Custom 8.1.22+: SlowDNS -> Tipo TXT, cole o NS e a chave."
-    echo " (Se usar modo 'Automatic', prefira também um servidor compatível.)"
+    echo " No HTTP Custom 8.1.22+: SlowDNS -> Tipo DNSTT (ou TXT), cole o NS e a chave."
+    echo " O modo 'Automatic' exige servidor multi-tipo da ePro; este usa dnstt clássico."
     echo -e "${C_CYAN}════════════════════════════════════════════════════${C_NC}"
     pause
 }
