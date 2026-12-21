@@ -556,7 +556,7 @@ full_uninstall(){
     done
     rm -f "$BOT_SERVICE" "$BOT_SCRIPT" "$BOT_CONF" "$BOT_OFFSET_FILE" "$AUTO_BACKUP_CONF" 2>/dev/null
     rm -f "$LIMITER_SERVICE" "$LIMITER_SCRIPT" "$LIMITER_CONF" 2>/dev/null
-    rm -f "$SDNS_SERVICE" /usr/local/bin/dnstt-server 2>/dev/null
+    rm -f "$SDNS_SERVICE" /usr/local/bin/slowdns-server /usr/local/bin/dnstt-server 2>/dev/null
     rm -rf "$SDNS_DIR" 2>/dev/null
 
     msg "Removendo arquivos do VPNManager..."

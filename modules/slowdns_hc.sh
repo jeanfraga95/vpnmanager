@@ -1,6 +1,8 @@
 #!/bin/bash
-# Backend HC-only: pacote AMD64 fornecido em 2026-12-20.
+# Backend HC-only (HTTP Custom). Binário oficial fornecido (amd64).
+# ARM64: usa binário nativo se existir (slowdns-hc-arm64); senão usa QEMU + amd64.
 SDNS_HC_EXPECTED_SHA256="4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7"
+SDNS_HC_ARM64_SHA256="${SDNS_HC_ARM64_SHA256:-}"  # defina quando houver build arm64 oficial
 
 # Subshell para isolar o trap de rollback do menu principal.
 _sdns_hc_apply(){ (
@@ -15,34 +17,48 @@ _sdns_hc_apply(){ (
         fail "Porta inválida."; exit 1; }
     [[ "$upstream" =~ $upstream_pattern ]] && ((10#${BASH_REMATCH[2]} > 0 && 10#${BASH_REMATCH[2]} < 65536)) || {
         fail "Destino SSH inválido."; exit 1; }
-    printf '%s  %s\n' "$SDNS_HC_EXPECTED_SHA256" "$source_bin" | sha256sum -c --status || {
-        fail "Binário SlowDNS HC ausente ou checksum inválido. Atualize o VPNManager."; exit 1; }
     case "$(uname -m)" in
         x86_64|amd64) ;;
         aarch64|arm64)
-            runner="/usr/bin/qemu-x86_64-static"
-            if [[ ! -x "$runner" ]]; then
-                msg "Instalando QEMU para executar o pacote AMD64 em ARM64..."
-                apt-get update -qq && apt-get install -y qemu-user-static || exit 1
+            if [[ -f "$INSTALL_DIR/modules/slowdns-hc-arm64" ]]; then
+                source_bin="$INSTALL_DIR/modules/slowdns-hc-arm64"
+                if [[ -n "$SDNS_HC_ARM64_SHA256" ]]; then
+                    printf '%s  %s\n' "$SDNS_HC_ARM64_SHA256" "$source_bin" | sha256sum -c --status || {
+                        fail "Binário SlowDNS HC arm64 com checksum inválido."; exit 1; }
+                    payload="/usr/local/lib/vpnmanager/slowdns-hc-arm64-${SDNS_HC_ARM64_SHA256:0:12}"
+                else
+                    payload="/usr/local/lib/vpnmanager/slowdns-hc-arm64-$(sha256sum "$source_bin" | awk '{print substr($1,1,12)}')"
+                fi
+                msg "SlowDNS HC ARM64 nativo detectado (sem emulador)."
+            else
+                runner="/usr/bin/qemu-x86_64-static"
+                if [[ ! -x "$runner" ]]; then
+                    msg "ARM64 sem binário HC nativo: instalando qemu-x86_64-static para rodar o pacote amd64..."
+                    apt-get update -qq >/tmp/slowdns_qemu_apt.log 2>&1 && apt-get install -y qemu-user-static >/tmp/slowdns_qemu_apt.log 2>&1 || true
+                fi
+                [[ -x "$runner" ]] || { fail "qemu-x86_64-static não disponível. Instale 'qemu-user-static' ou forneça modules/slowdns-hc-arm64 (build arm64)."; exit 1; }
+                msg "SlowDNS HC amd64 em ARM64 via QEMU (sem build arm64 oficial disponível)."
             fi
-            [[ -x "$runner" ]] || exit 1
-            msg "SlowDNS HC AMD64 em ARM64 via QEMU (há custo de emulação)."
             ;;
-        *) fail "Pacote HC disponível para AMD64 ou ARM64 via QEMU."; exit 1 ;;
+        *) fail "Arquitetura não suportada para SlowDNS HC: $(uname -m)"; exit 1 ;;
     esac
+    if [[ -z "$runner" && "$source_bin" == "$INSTALL_DIR/modules/slowdns-hc-amd64" ]]; then
+        printf '%s  %s\n' "$SDNS_HC_EXPECTED_SHA256" "$source_bin" | sha256sum -c --status || {
+            fail "Binário SlowDNS HC ausente ou checksum inválido. Atualize o VPNManager."; exit 1; }
+    fi
     install -d -m 755 /usr/local/lib/vpnmanager || exit 1
-    if [[ ! -f "$payload" ]] || ! printf '%s  %s\n' "$SDNS_HC_EXPECTED_SHA256" "$payload" | sha256sum -c --status; then
+    if [[ ! -f "$payload" ]] || { [[ -z "$runner" && "$source_bin" == "$INSTALL_DIR/modules/slowdns-hc-amd64" ]] && ! printf '%s  %s\n' "$SDNS_HC_EXPECTED_SHA256" "$payload" | sha256sum -c --status; }; then
         install -m 755 "$source_bin" "$payload.new" && mv -f "$payload.new" "$payload" || exit 1
     fi
     local command=("$payload")
     [[ -z "$runner" ]] || command=("$runner" "$payload")
     timeout 20 "${command[@]}" -help > /tmp/slowdns-hc-help.log 2>&1
     grep -q -- '-record-type' /tmp/slowdns-hc-help.log || {
-        fail "O binário HC não executou nesta VPS."; exit 1; }
+        fail "O binário HC não executou nesta VPS."; sed -n '1,5p' /tmp/slowdns-hc-help.log 2>/dev/null; exit 1; }
 
     mkdir -p /root/vpnmanager_backups || exit 1
     backup=$(mktemp -d /root/vpnmanager_backups/slowdns-hc.XXXXXXXX) || exit 1
-    [[ ! -e "$DNSTT_BIN" ]] || cp -a "$DNSTT_BIN" "$backup/dnstt-server" || exit 1
+    [[ ! -e "$SDNS_BIN" ]] || cp -a "$SDNS_BIN" "$backup/slowdns-server" || exit 1
     [[ ! -f "$SDNS_SERVICE" ]] || cp -a "$SDNS_SERVICE" "$backup/slowdns.service" || exit 1
     [[ ! -d "$SDNS_DIR" ]] || cp -a "$SDNS_DIR" "$backup/config" || exit 1
     systemctl is-active --quiet slowdns && active=1
@@ -54,9 +70,9 @@ _sdns_hc_apply(){ (
             systemctl stop slowdns 2>/dev/null || true
             [[ $enabled -eq 1 ]] || systemctl disable slowdns 2>/dev/null || true
             [[ $had_rule -eq 1 ]] || iptables -t nat -D PREROUTING -p udp --dport 53 -j REDIRECT --to-port "$port" 2>/dev/null || true
-            if [[ -e "$backup/dnstt-server" ]]; then
-                cp -a "$backup/dnstt-server" "$DNSTT_BIN.rollback" && mv -f "$DNSTT_BIN.rollback" "$DNSTT_BIN"
-            else rm -f "$DNSTT_BIN"; fi
+            if [[ -e "$backup/slowdns-server" ]]; then
+                cp -a "$backup/slowdns-server" "$SDNS_BIN.rollback" && mv -f "$SDNS_BIN.rollback" "$SDNS_BIN"
+            else rm -f "$SDNS_BIN"; fi
             if [[ -f "$backup/slowdns.service" ]]; then
                 cp -a "$backup/slowdns.service" "$SDNS_SERVICE"
             else rm -f "$SDNS_SERVICE"; fi
@@ -88,8 +104,8 @@ _sdns_hc_apply(){ (
     rc=$?
     [[ $rc -eq 124 ]] && grep -q 'DNS mode auto enabled' "$backup/preflight.log" || {
         fail "Falha no teste de inicialização HC."; exit 1; }
-    printf '#!/bin/bash\nexec %s %s "$@"\n' "$runner" "$payload" > "$DNSTT_BIN.new" || exit 1
-    chmod 755 "$DNSTT_BIN.new" && mv -f "$DNSTT_BIN.new" "$DNSTT_BIN" || exit 1
+    printf '#!/bin/bash\nexec %s %s "$@"\n' "$runner" "$payload" > "$SDNS_BIN.new" || exit 1
+    chmod 755 "$SDNS_BIN.new" && mv -f "$SDNS_BIN.new" "$SDNS_BIN" || exit 1
     SDNS_BACKEND="hc"
     _write_slowdns_service "$domain" "$port" "$upstream" || exit 1
     systemctl enable slowdns && systemctl restart slowdns || exit 1
