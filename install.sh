@@ -271,6 +271,15 @@ step_copy_modules(){
     done
     chmod +x "$INSTALL_DIR/menu.sh"
     chmod +x "$INSTALL_DIR/modules/"*.sh
+
+    # SlowDNS HC arm64 nativo (opcional): se o binario arm64 existir no repo,
+    # copia tambem. O modulo (_sdns_hc_apply) detecta em ARM64 e usa sem qemu.
+    # NAO fica em REQUIRED_MODULES para nao quebrar instalacoes sem o arquivo.
+    if [[ -f "$SCRIPT_DIR/modules/slowdns-hc-arm64" ]]; then
+        cp "$SCRIPT_DIR/modules/slowdns-hc-arm64" "$INSTALL_DIR/modules/slowdns-hc-arm64"
+        chmod +x "$INSTALL_DIR/modules/slowdns-hc-arm64"
+    fi
+
     ln -sf "$INSTALL_DIR/menu.sh" "$BIN_LINK"
 
     # Units do proxy unificado: o passo de portas habilita e inicia as duas.

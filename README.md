@@ -43,6 +43,36 @@ SHA-256 do executável:
 `4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7`.
 Documentação original: `docs/slowdns-hc-upstream.md`.
 
+### ARM64: binário nativo (gancho para quando existir)
+
+O pacote oficial do SlowDNS HC só existe para **AMD64**. Em **ARM64/aarch64** o
+módulo roda o amd64 via `qemu-user-static` (emulação, com custo de CPU). Quando o
+fornecedor lançar um build **arm64 nativo**, o VPNManager já está preparado para
+usá-lo **sem emulador** — não é preciso alterar código:
+
+1. Adicione o binário em `modules/slowdns-hc-arm64` no repositório (executável,
+   mesmo formato de `modules/slowdns-hc-amd64`). O `install.sh` o copia
+   automaticamente em novas instalações (cópia opcional, não obrigatória).
+2. (Opcional, recomendado) Em `modules/slowdns_hc.sh`, defina o checksum para
+   validar a integridade como faz com o amd64:
+   `SDNS_HC_ARM64_SHA256="<sha256-do-binario-arm64>"`.
+3. Em instalação já existente, copie o binário para
+   `/etc/VPNManager/modules/slowdns-hc-arm64` (`chmod +x`) e reaplique pelo menu
+   **SlowDNS → 4) Atualizar para SlowDNS HC (mantém chaves)**.
+
+Na reaplicação, `_sdns_hc_apply` detecta `uname -m`:
+- `x86_64|amd64` → usa `slowdns-hc-amd64` nativo;
+- `aarch64|arm64` → se existir `slowdns-hc-arm64`, usa **nativo (sem qemu)**;
+  senão cai no qemu com o amd64 (comportamento atual).
+
+Chaves, domínio NS e upstream são preservados; o wrapper
+`/usr/local/bin/slowdns-server` passa a apontar para o payload arm64.
+
+> **Nota:** o binário amd64 atual é Go, empacotado com UPX e *stripped* (sem
+> símbolos/build info), portanto **não é viável descompilar/recompilar** um arm64
+> idêntico a partir dele. O caminho correto é obter o build arm64 oficial com o
+> fornecedor do pacote HC.
+
 ## Instalação rápida (pacote tar)
 
 tar xzf vpnmanager-lite_tar.gz <br>
