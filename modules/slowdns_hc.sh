@@ -34,9 +34,25 @@ _sdns_hc_apply(){ (
                 runner="/usr/bin/qemu-x86_64-static"
                 if [[ ! -x "$runner" ]]; then
                     msg "ARM64 sem binário HC nativo: instalando qemu-x86_64-static para rodar o pacote amd64..."
-                    apt-get update -qq >/tmp/slowdns_qemu_apt.log 2>&1 && apt-get install -y qemu-user-static >/tmp/slowdns_qemu_apt.log 2>&1 || true
+                    dpkg --remove-architecture amd64 >/dev/null 2>&1 || true
+                    apt-get update -qq >/tmp/slowdns_qemu_apt.log 2>&1 || true
+                    apt-get install -y qemu-user-static >>/tmp/slowdns_qemu_apt.log 2>&1 || true
+                fi
+                if [[ ! -x "$runner" ]]; then
+                    local _qdeb="/tmp/qemu-user-static.deb" _qdir="/tmp/qemu-extract"
+                    rm -rf "$_qdir" "$_qdeb"
+                    if wget -q -O "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null \
+                       || curl -fsSL -o "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null; then
+                        mkdir -p "$_qdir" && dpkg-deb -x "$_qdeb" "$_qdir" 2>/dev/null || true
+                        if [[ -f "$_qdir/usr/bin/qemu-x86_64-static" ]]; then
+                            install -m 755 "$_qdir/usr/bin/qemu-x86_64-static" "$runner"
+                        fi
+                    fi
                 fi
                 [[ -x "$runner" ]] || { fail "qemu-x86_64-static não disponível. Instale 'qemu-user-static' ou forneça modules/slowdns-hc-arm64 (build arm64)."; exit 1; }
+                timeout 10 "$runner" "$source_bin" -help >/tmp/slowdns-hc-help-qemu.log 2>&1 || true
+                grep -q -- '-record-type' /tmp/slowdns-hc-help-qemu.log || {
+                    fail "qemu-x86_64-static não conseguiu executar o binário SlowDNS HC amd64."; sed -n '1,5p' /tmp/slowdns-hc-help-qemu.log 2>/dev/null; exit 1; }
                 msg "SlowDNS HC amd64 em ARM64 via QEMU (sem build arm64 oficial disponível)."
             fi
             ;;
