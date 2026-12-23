@@ -32,22 +32,33 @@ _sdns_hc_apply(){ (
                 msg "SlowDNS HC ARM64 nativo detectado (sem emulador)."
             else
                 runner="/usr/bin/qemu-x86_64-static"
-                if [[ ! -x "$runner" ]]; then
-                    msg "ARM64 sem binário HC nativo: instalando qemu-x86_64-static para rodar o pacote amd64..."
-                    dpkg --remove-architecture amd64 >/dev/null 2>&1 || true
-                    apt-get update -qq >/tmp/slowdns_qemu_apt.log 2>&1 || true
-                    apt-get install -y qemu-user-static >>/tmp/slowdns_qemu_apt.log 2>&1 || true
+                _qemu_need_upgrade=0
+                if [[ -x "$runner" ]]; then
+                    _qver=\$("$runner" --version 2>/dev/null | awk '/version/{print $NF; exit}')
+                    case "$_qver" in 0.*|1.*|2.*|3.*|4.*|5.*|6.*|7.*) _qemu_need_upgrade=1 ;; esac
                 fi
-                if [[ ! -x "$runner" ]]; then
-                    local _qdeb="/tmp/qemu-user-static.deb" _qdir="/tmp/qemu-extract"
-                    rm -rf "$_qdir" "$_qdeb"
-                    if wget -q -O "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null \
-                       || curl -fsSL -o "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null; then
-                        mkdir -p "$_qdir" && dpkg-deb -x "$_qdeb" "$_qdir" 2>/dev/null || true
-                        if [[ -f "$_qdir/usr/bin/qemu-x86_64-static" ]]; then
-                            install -m 755 "$_qdir/usr/bin/qemu-x86_64-static" "$runner"
-                        fi
+                if [[ ! -x "$runner" || "$_qemu_need_upgrade" -eq 1 ]]; then
+                    msg "ARM64 sem binário HC nativo: instalando/atualizando qemu-x86_64-static (8.2+) para rodar o pacote amd64..."
+                    dpkg --remove-architecture amd64 >/dev/null 2>&1 || true
+                    if [[ ! -x "$runner" ]]; then
+                        apt-get update -qq >/tmp/slowdns_qemu_apt.log 2>&1 || true
+                        apt-get install -y qemu-user-static >>/tmp/slowdns_qemu_apt.log 2>&1 || true
                     fi
+                    # garante qemu >=8.2 (6.x é muito lento para SlowDNS HC)
+                    _qver=""
+                    [[ -x "$runner" ]] && _qver=\$("$runner" --version 2>/dev/null | awk '/version/{print $NF; exit}')
+                    case "$_qver" in ''|0.*|1.*|2.*|3.*|4.*|5.*|6.*|7.*)
+                        local _qdeb="/tmp/qemu-user-static.deb" _qdir="/tmp/qemu-extract"
+                        rm -rf "$_qdir" "$_qdeb"
+                        if wget -q -O "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null \
+                           || curl -fsSL -o "$_qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null; then
+                            mkdir -p "$_qdir" && dpkg-deb -x "$_qdeb" "$_qdir" 2>/dev/null || true
+                            if [[ -f "$_qdir/usr/bin/qemu-x86_64-static" ]]; then
+                                install -m 755 "$_qdir/usr/bin/qemu-x86_64-static" "${runner}.new" && mv -f "${runner}.new" "$runner"
+                            fi
+                        fi
+                        ;;
+                    esac
                 fi
                 [[ -x "$runner" ]] || { fail "qemu-x86_64-static não disponível. Instale 'qemu-user-static' ou forneça modules/slowdns-hc-arm64 (build arm64)."; exit 1; }
                 timeout 10 "$runner" "$source_bin" -help >/tmp/slowdns-hc-help-qemu.log 2>&1 || true
