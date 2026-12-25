@@ -52,52 +52,6 @@ FALLBACK_BIN="$INSTALL_DIR/bin/fallback-proxy/fallback-proxy"
 # O binario e instalado em $INSTALL_DIR/bin. O uninstall remove a copia
 # antiga em /usr/local/bin; apontar para ela deixava hcr-server em 203/EXEC.
 HCR_BIN="$INSTALL_DIR/bin/hcr-server"
-# HCR 0.1.29 - Patch 1 e amd64-only: em ARM64 roda via qemu-x86_64-static >= 8.2.
-_hcr_install_arm64(){
-    local payload="/usr/local/lib/vpnmanager/hcr-server-0.1.29-amd64"
-    local runner="/usr/bin/qemu-x86_64-static"
-    local expected="d752aba7081672cc54ec97e4e21d5fe21ec33a2f4872c753e2638aec5beee124"
-    install -d -m 755 /usr/local/lib/vpnmanager || return 1
-    if [[ ! -f "$payload" ]] || ! printf '%s  %s
-' "$expected" "$payload" | sha256sum -c --status; then
-        cp "$INSTALL_DIR/bin/hcr-server" "$payload.new" || return 1
-        chmod 755 "$payload.new"
-        mv -f "$payload.new" "$payload" || return 1
-    fi
-    local qver="" need=0
-    [[ -x "$runner" ]] && qver=$("$runner" --version 2>/dev/null | awk '/version/{print $NF; exit}')
-    case "$qver" in ''|0.*|1.*|2.*|3.*|4.*|5.*|6.*|7.*) need=1 ;; esac
-    if [[ "$need" -eq 1 ]]; then
-        dpkg --remove-architecture amd64 >/dev/null 2>&1 || true
-        if [[ ! -x "$runner" ]]; then
-            apt-get update -qq >/tmp/hcr_qemu_apt.log 2>&1 || true
-            apt-get install -y qemu-user-static >>/tmp/hcr_qemu_apt.log 2>&1 || true
-        fi
-        qver=""
-        [[ -x "$runner" ]] && qver=$("$runner" --version 2>/dev/null | awk '/version/{print $NF; exit}')
-        case "$qver" in ''|0.*|1.*|2.*|3.*|4.*|5.*|6.*|7.*)
-            local qdeb="/tmp/qemu-user-static.deb" qdir="/tmp/qemu-extract"
-            rm -rf "$qdir" "$qdeb"
-            if wget -q -O "$qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null                || curl -fsSL -o "$qdeb" "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1_arm64.deb" 2>/dev/null; then
-                mkdir -p "$qdir" && dpkg-deb -x "$qdeb" "$qdir" 2>/dev/null || true
-                if [[ -f "$qdir/usr/bin/qemu-x86_64-static" ]]; then
-                    install -m 755 "$qdir/usr/bin/qemu-x86_64-static" "${runner}.new" && mv -f "${runner}.new" "$runner"
-                fi
-            fi
-            ;;
-        esac
-    fi
-    [[ -x "$runner" ]] || return 1
-    cat > "$HCR_BIN.new" << 'WRAP'
-#!/bin/bash
-exec /usr/bin/qemu-x86_64-static /usr/local/lib/vpnmanager/hcr-server-0.1.29-amd64 "$@"
-WRAP
-    chmod 755 "$HCR_BIN.new"
-    mv -f "$HCR_BIN.new" "$HCR_BIN"
-}
-case "$(uname -m)" in
-    aarch64|arm64) _hcr_install_arm64 || echo "  [aviso] falha ao preparar HCR ARM64 via QEMU" ;;
-esac
 
 mkdir -p "$INSTALL_DIR/conf" "$INSTALL_DIR/bin" \
          /etc/systemd/system/vpnproxy-xhttp-8443.service.d
@@ -167,7 +121,7 @@ Wants=network-online.target sshd-bhttp.service
 
 [Service]
 Type=simple
-ExecStart=$HCR_BIN --listen 127.0.0.1:18082 --target 127.0.0.1:2223 --transport auto --tls-cert $INSTALL_DIR/conf/hcr_80_cert.pem --tls-key $INSTALL_DIR/conf/hcr_80_key.pem --max-download-frame 6144 --download-poll-timeout 8s --session-stats-interval 0 --max-connections 4096 --max-sessions 128 --max-sessions-per-ip 128
+ExecStart=$HCR_BIN --listen 127.0.0.1:18082 --target 127.0.0.1:2223 --transport auto --tls-cert $INSTALL_DIR/conf/hcr_80_cert.pem --tls-key $INSTALL_DIR/conf/hcr_80_key.pem --max-download-frame 262140 --download-poll-timeout 15s --session-timeout 5m --session-stats-interval 0 --max-connections 4096 --max-sessions 128 --max-sessions-per-ip 128
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=131072
